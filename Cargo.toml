@@ -1,0 +1,20 @@
+[package]
+name = "ps3-decomp-studio"
+version = "1.0.0"
+edition = "2021"
+description = "PS3 Decomp Studio: decompile your decrypted PS3 games to C with Ghidra and browse the result"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "ps3-decomp-studio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "=0.31.1"
+rfd = "0.15"
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+strip = true
