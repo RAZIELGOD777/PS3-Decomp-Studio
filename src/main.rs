@@ -6,6 +6,8 @@ mod jobs;
 mod native;
 mod recomp;
 mod winexport;
+mod appimage;
+mod srcbuild;
 mod ps3;
 
 use eframe::egui;
@@ -575,6 +577,23 @@ impl App {
         self.job = Some(Job { rx, cancel: Cancel::default(), project: Some(p.dir.clone()), what: if rust { "rust" } else { "cpp" }, title, stage: "Starting".into(), progress: 0.0, lines: vec![], started: Instant::now(), ended: None });
     }
 
+    /// Compile the decompiled C
+    fn start_source(&mut self, p: &Project) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        let dir = p.dir.clone();
+        std::thread::spawn(move || {
+            let r = srcbuild::build(&dir, &tx, &c2);
+            let _ = tx.send(Msg::Done(r));
+        });
+        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "source", title: p.title.clone(), stage: "Starting".into(), progress: 0.02, lines: vec![], started: Instant::now(), ended: None });
+    }
+
     /// Build the native game (and the runtime, the first time)
     fn start_native(&mut self, p: &Project) {
         if self.busy() {
@@ -607,6 +626,23 @@ impl App {
             let _ = tx.send(Msg::Done(r));
         });
         self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "exe", title: p.title.clone(), stage: "Starting".into(), progress: 0.02, lines: vec![], started: Instant::now(), ended: None });
+    }
+
+    /// Export <game>.AppImage
+    fn start_appimage(&mut self, p: &Project, with_game: bool) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        let proj = p.clone();
+        std::thread::spawn(move || {
+            let r = appimage::export(&proj, with_game, &tx, &c2);
+            let _ = tx.send(Msg::Done(r));
+        });
+        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "appimage", title: p.title.clone(), stage: "Starting".into(), progress: 0.02, lines: vec![], started: Instant::now(), ended: None });
     }
 
     fn start_recomp(&mut self, p: &Project) {
@@ -686,7 +722,7 @@ impl App {
             match &r {
                 Ok(dir) => {
                     j.progress = 1.0;
-                    j.stage = match j.what { "add" => "Added".into(), "recomp" => "Game recompiled to .exe".into(), "names" => "Names updated".into(), "cpp" => "C++ copy written".into(), "rust" => "Rust copy written".into(), "native" => "Native game built".into(), "exe" => "Windows .exe exported".into(), "firmware" => "System software installed".into(), _ => "Decompiled".into() };
+                    j.stage = match j.what { "add" => "Added".into(), "recomp" => "Game recompiled to .exe".into(), "names" => "Names updated".into(), "cpp" => "C++ copy written".into(), "rust" => "Rust copy written".into(), "native" => "Native game built".into(), "exe" => "Windows .exe exported".into(), "appimage" => "AppImage exported".into(), "source" => "Built from source".into(), "firmware" => "System software installed".into(), _ => "Decompiled".into() };
                     if j.project.is_none() && j.what == "add" {
                         j.project = Some(dir.clone());
                     }
@@ -1174,7 +1210,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let can = !self.busy() && self.ghidra.is_some();
-                let label = if running_here { "Decompiling…" } else if p.decompiled { "↻  Decompile again" } else { "▶  Decompile" };
+                let label = if running_here && self.job.as_ref().is_some_and(|j| j.what == "decompile") { "Decompiling…" } else if p.decompiled { "↻  Decompile again" } else { "▶  Decompile" };
                 let r = button(ui, label, BtnStyle::Primary, can, 200.0);
                 let r = if self.ghidra.is_none() { r.on_hover_text("Ghidra was not found: see the status at the top right") } else { r.on_hover_text("Runs Ghidra on every CPU core. Your game files are only read.") };
                 if r.clicked() {
@@ -1226,6 +1262,24 @@ impl App {
                         }
                         if have && fn_chip(ui, &format!("Open {folder}"), ACCENT2).clicked() {
                             jobs::open_folder(&p.dir.join(folder));
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(egui::RichText::new("Compile the C").color(DIM));
+                    let here = self.job.as_ref().is_some_and(|j| j.ended.is_none() && j.project.as_ref() == Some(&p.dir) && j.what == "source");
+                    if button(ui, if here { "Building…" } else { "Build from source" }, BtnStyle::Plain, !self.busy(), 0.0).on_hover_text("Compiles the C in decomp/src with clang, with your changes in it, and lists every function the compiler refuses. It makes a library of compiled functions (build-source/game.a), not a playable game: use the buttons below for that.").clicked() {
+                        self.start_source(p);
+                    }
+                    if let Some(s) = srcbuild::summary(&p.dir) {
+                        ui.label(egui::RichText::new(format!("{s} compiled")).color(GOOD));
+                        if fn_chip(ui, "Open the report", TEXT).clicked() {
+                            jobs::open_folder(&srcbuild::report(&p.dir));
+                        }
+                        if fn_chip(ui, "Open build-source", ACCENT2).clicked() {
+                            jobs::open_folder(&srcbuild::dir(&p.dir));
                         }
                     }
                 });
@@ -1871,7 +1925,7 @@ impl App {
                 });
             });
             step(ui, 4, |ui| {
-                ui.label("RPCS3 saves EBOOT.elf next to it. Then press Check again.");
+                ui.label("RPCS3 saves a decrypted .elf next to it. Then press Check again.");
             });
             ui.add_space(4.0);
             ui.label(egui::RichText::new("The Studio never decrypts anything itself, and never changes your game files.").font(prop(12.5)).color(alpha(DIM, 0.85)));
@@ -2097,6 +2151,22 @@ impl App {
                 }
             });
             ui.add_space(10.0);
+            ui.label(egui::RichText::new("For any Linux PC: the game as one file you can start with a double-click, run by RPCS3's Linux build.").color(DIM).font(prop(13.0)));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let ok = !self.busy() && boot.is_some();
+                if button(ui, "Export AppImage", BtnStyle::Primary, ok, 0.0).on_hover_text("The AppImage asks for your game folder the first time it starts").clicked() {
+                    self.start_appimage(p, false);
+                }
+                if button(ui, "Export AppImage + game files", BtnStyle::Plain, ok, 0.0).on_hover_text("Puts the game into the AppImage too, so the one file is complete. Needs about as much space as the game.").clicked() {
+                    self.start_appimage(p, true);
+                }
+                let made = appimage::file(p);
+                if made.exists() && fn_chip(ui, "Open the AppImage's folder", TEXT).clicked() {
+                    jobs::open_folder(made.parent().unwrap());
+                }
+            });
+            ui.add_space(10.0);
             ui.label(egui::RichText::new("For Windows: a folder with the game's own .exe, started through RPCS3's Windows build.").color(DIM).font(prop(13.0)));
             self.export_buttons(ui, p, boot.is_some());
         });
@@ -2134,6 +2204,10 @@ impl App {
                 }
                 if built && fn_chip(ui, "Open the .exe's folder", TEXT).clicked() {
                     jobs::open_folder(&recomp::dir(p).unwrap());
+                }
+                let code = recomp::dir(p).unwrap().join("port/recompiled");
+                if built && code.exists() && fn_chip(ui, "Open its C++ source", ACCENT2).on_hover_text("The game's code as this .exe is built from it. Change it, press Recompile again, and your change is in the game: only changed files are compiled.").clicked() {
+                    jobs::open_folder(&code);
                 }
                 if fn_chip(ui, "About this port", TEXT).on_hover_text(port.page).clicked() {
                     jobs::open_folder(Path::new(port.page));
@@ -2455,11 +2529,11 @@ impl eframe::App for App {
 
 fn cli(args: &[String]) -> Option<i32> {
     let cmd = args.get(1)?.as_str();
-    if !matches!(cmd, "--add" | "--decompile" | "--export" | "--to-cpp" | "--to-rust" | "--build-native" | "--export-exe" | "--export-exe-full" | "--recompile" | "--install-firmware" | "--list" | "--help") {
+    if !matches!(cmd, "--add" | "--decompile" | "--export" | "--to-cpp" | "--to-rust" | "--build-native" | "--export-exe" | "--export-exe-full" | "--export-appimage" | "--export-appimage-full" | "--build-source" | "--recompile" | "--install-firmware" | "--list" | "--help") {
         return None;
     }
     if cmd == "--help" {
-        println!("ps3-decomp-studio                 open the Studio\nps3-decomp-studio --add PATH      add a game folder or executable\nps3-decomp-studio --decompile P   add (if needed) and decompile; P is a game or a project folder\nps3-decomp-studio --export P      write the C again from a finished Ghidra analysis\nps3-decomp-studio --to-cpp P      write a C++ copy of the decompiled code (decomp-cpp)\nps3-decomp-studio --to-rust P     write an unsafe Rust copy of the decompiled code (decomp-rust)\nps3-decomp-studio --build-native P  build the game as a native app in ~/Games/PS3 Native (Linux)\nps3-decomp-studio --export-exe P  make a Windows folder with the game's own .exe (--export-exe-full also copies the game files)\nps3-decomp-studio --recompile P   recompile the game itself to a Windows .exe (games with a known port: Demon's Souls, Apache: Air Assault)\nps3-decomp-studio --install-firmware PS3UPDAT.PUP  install the PS3 system software for native games\nps3-decomp-studio --list          list the projects");
+        println!("ps3-decomp-studio                 open the Studio\nps3-decomp-studio --add PATH      add a game folder or executable\nps3-decomp-studio --decompile P   add (if needed) and decompile; P is a game or a project folder\nps3-decomp-studio --export P      write the C again from a finished Ghidra analysis\nps3-decomp-studio --to-cpp P      write a C++ copy of the decompiled code (decomp-cpp)\nps3-decomp-studio --to-rust P     write an unsafe Rust copy of the decompiled code (decomp-rust)\nps3-decomp-studio --build-source P  compile the decompiled C and list the functions the compiler refuses (needs clang)\nps3-decomp-studio --build-native P  build the game as a native app in ~/Games/PS3 Native (Linux)\nps3-decomp-studio --export-exe P  make a Windows folder with the game's own .exe (--export-exe-full also copies the game files)\nps3-decomp-studio --export-appimage P  make one AppImage file for Linux (--export-appimage-full also puts the game files in)\nps3-decomp-studio --recompile P   recompile the game itself to a Windows .exe (games with a known port: Demon's Souls, Apache: Air Assault)\nps3-decomp-studio --install-firmware PS3UPDAT.PUP  install the PS3 system software for native games\nps3-decomp-studio --list          list the projects");
         return Some(0);
     }
     if cmd == "--list" {
@@ -2495,6 +2569,9 @@ fn cli(args: &[String]) -> Option<i32> {
             "--to-rust" => {
                 convert::export_rust(&dir, &tx)?;
             }
+            "--build-source" => {
+                srcbuild::build(&dir, &tx, &Cancel::default())?;
+            }
             "--build-native" => {
                 let p = jobs::read_project(&dir).ok_or("not a project folder")?;
                 native::build_game(&p, &tx, &Cancel::default())?;
@@ -2505,6 +2582,13 @@ fn cli(args: &[String]) -> Option<i32> {
                     return Err(format!("this downloads Microsoft's C runtime and Windows SDK: read the licence ({}) and add --accept-microsoft-license if you accept it", recomp::MS_LICENCE));
                 }
                 recomp::recompile(&p, &tx, &Cancel::default())?;
+            }
+            "--export-appimage" | "--export-appimage-full" => {
+                if !native::supported() {
+                    return Err("AppImages can only be made on Linux".into());
+                }
+                let p = jobs::read_project(&dir).ok_or("not a project folder")?;
+                appimage::export(&p, cmd.ends_with("-full"), &tx, &Cancel::default())?;
             }
             "--export-exe" | "--export-exe-full" => {
                 let p = jobs::read_project(&dir).ok_or("not a project folder")?;

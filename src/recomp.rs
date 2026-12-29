@@ -174,7 +174,7 @@ fn own_files(q: &Port, d: &Path) -> Result<(), String> {
 }
 
 /// RPCS3 itself, to unpack a game's encrypted data archives: the Studio's own runtime, else the installed one
-fn rpcs3(tx: &Sender<Msg>) -> Option<PathBuf> {
+pub fn rpcs3(tx: &Sender<Msg>) -> Option<PathBuf> {
     if cfg!(windows) {
         return winexport::windows_runtime(tx).ok().map(|d| d.join("rpcs3.exe"));
     }

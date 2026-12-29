@@ -83,13 +83,13 @@ pub fn lex(s: &str) -> Vec<T> {
     v
 }
 
-const C_KEYWORDS: &[&str] = &[
+pub const C_KEYWORDS: &[&str] = &[
     "if", "else", "while", "do", "for", "return", "goto", "switch", "case", "default", "break", "continue", "sizeof", "void", "true", "false", "struct", "union", "enum",
     "const", "volatile", "unsigned", "signed", "static", "extern", "typedef", "pragma", "once", "include", "NULL",
 ];
 
 /// Ghidra's type names and what they mean (C type, Rust type)
-const TYPES: &[(&str, &str, &str)] = &[
+pub const TYPES: &[(&str, &str, &str)] = &[
     ("undefined", "unsigned char", "u8"),
     ("undefined1", "unsigned char", "u8"),
     ("undefined2", "unsigned short", "u16"),
@@ -128,7 +128,7 @@ fn is_type(name: &str, structs: &BTreeSet<String>) -> bool {
 }
 
 /// Ghidra's helpers: CONCAT44(a,b), ZEXT48(x), SEXT48, SUB41(x,off), CARRY4, SCARRY4, SBORROW4...
-fn helper_sizes(name: &str) -> Option<(&'static str, usize, usize)> {
+pub fn helper_sizes(name: &str) -> Option<(&'static str, usize, usize)> {
     for p in ["CONCAT", "ZEXT", "SEXT", "SUB"] {
         if let Some(r) = name.strip_prefix(p) {
             if r.is_empty() || !r.bytes().all(|c| c.is_ascii_digit()) {
@@ -148,7 +148,7 @@ fn helper_sizes(name: &str) -> Option<(&'static str, usize, usize)> {
     None
 }
 
-fn bytes_type_cpp(n: usize) -> &'static str {
+pub fn bytes_type_cpp(n: usize) -> &'static str {
     match n {
         1 => "unsigned char",
         2 => "unsigned short",
@@ -176,7 +176,7 @@ struct Uses {
     helpers: BTreeSet<String>,
 }
 
-fn is_global(name: &str) -> bool {
+pub fn is_global(name: &str) -> bool {
     // Ghidra names globals after their kind and address: DAT_018fd274, PTR_s_Text_018fd274, s_Text_018fd274...
     let tail = name.rsplit('_').next().unwrap_or("");
     name.contains('_') && tail.len() >= 8 && tail.bytes().all(|c| c.is_ascii_hexdigit()) && !name.starts_with("FUN_") && !name.starts_with("LAB_") && !name.starts_with("thunk_FUN_")
@@ -213,7 +213,7 @@ fn scan(files: &[PathBuf], defined: &HashSet<String>) -> Uses {
     u
 }
 
-fn sources(p: &Path) -> Vec<PathBuf> {
+pub fn sources(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(p.join("decomp/src")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect();
     v.sort();
     v

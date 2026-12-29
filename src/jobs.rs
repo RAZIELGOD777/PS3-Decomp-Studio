@@ -304,6 +304,62 @@ pub fn game_root(src: &Path) -> Option<PathBuf> {
     tries.into_iter().find(|d| find_ci(d, "PARAM.SFO").is_some() && find_ci(d, "USRDIR").is_some())
 }
 
+/// The game's real program when EBOOT.BIN is only a small starter for it (Gran Turismo 6: EBOOT.BIN 73 KB, EMAIN.SELF 9 MB)
+pub fn main_self(usr: &Path) -> Option<PathBuf> {
+    let size = |f: &Path| f.metadata().map(|m| m.len()).unwrap_or(0);
+    let eboot = size(&find_ci(usr, "EBOOT.BIN")?);
+    let big = std::fs::read_dir(usr).ok()?.flatten().map(|e| e.path())
+        .filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("self")) && f.is_file()).max_by_key(|f| size(f))?;
+    (size(&big) > 1 << 20 && size(&big) / 4 > eboot).then_some(big)
+}
+
+/// Lets RPCS3 decrypt a copy of an executable; the game's folder is only read. The result is kept for the next time.
+pub fn rpcs3_decrypt(rpcs3: &Path, file: &Path, tx: &Sender<Msg>) -> Result<PathBuf, String> {
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", file.display()))?;
+    let name = file.file_name().ok_or("no file name")?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(file, meta.len(), meta.modified().ok()), &mut h);
+    let dir = cache_dir().join("decrypted").join(format!("{:016x}", std::hash::Hasher::finish(&h)));
+    let elf = dir.join(name).with_extension("elf");
+    if elf.exists() {
+        return Ok(elf);
+    }
+    let _ = tx.send(Msg::Line(format!("{} is encrypted: RPCS3 decrypts a copy of it", name.to_string_lossy()), Kind::Info));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("settings")).map_err(|e| e.to_string())?;
+    let copy = dir.join(name);
+    std::fs::copy(file, &copy).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut c = Command::new(rpcs3);
+    c.arg("--headless").arg("--decrypt").arg(&copy);
+    // settings of its own, gone afterwards: an installed RPCS3 is never touched
+    let own = rpcs3.parent().map(|d| d.join("portable")).filter(|d| cfg!(windows) && !d.exists());
+    if let Some(o) = &own {
+        std::fs::create_dir_all(o).map_err(|e| e.to_string())?;
+    }
+    if !cfg!(windows) {
+        c.env("XDG_CONFIG_HOME", dir.join("settings")).env("XDG_CACHE_HOME", dir.join("settings")).env("QT_QPA_PLATFORM", "offscreen");
+    }
+    let r = run_logged(c, tx, &Cancel::default(), &dir.join("rpcs3.log"), |_| None);
+    if let Some(o) = &own {
+        let _ = std::fs::remove_dir_all(o);
+    }
+    let _ = std::fs::remove_file(&copy);
+    let _ = std::fs::remove_dir_all(dir.join("settings"));
+    // RPCS3 names it <file>.elf, whatever the case of the old ending
+    match std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|e| e.path()).find(|f| f.extension().is_some_and(|x| x == "elf" || x == "prx"))) {
+        Some(f) if !ps3::is_encrypted(&f) => {
+            if f != elf {
+                std::fs::rename(&f, &elf).map_err(|e| e.to_string())?;
+            }
+            Ok(elf)
+        }
+        _ => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(r.err().unwrap_or_else(|| "RPCS3 couldn't decrypt it".into()))
+        }
+    }
+}
+
 /// The decrypted executable for a game folder or file, or why there is none.
 /// RPCS3's "Decrypt PS3 Binaries" writes EBOOT.elf next to EBOOT.BIN; that is what we want.
 pub fn find_exe(src: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
@@ -318,6 +374,9 @@ pub fn find_exe(src: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
     if src.is_dir() {
         let root = game_root(src).ok_or_else(|| format!("{} doesn't look like a PS3 game: pick the folder with PS3_GAME, or one with PARAM.SFO and USRDIR", src.display()))?;
         let usr = find_ci(&root, "USRDIR").unwrap();
+        if let Some(m) = main_self(&usr) {
+            return find_exe(&m);
+        }
         if let Some(elf) = find_ci(&usr, "EBOOT.elf") {
             return Ok((elf, Some(root)));
         }
@@ -349,10 +408,28 @@ pub fn add_game(src: &Path, tx: &Sender<Msg>) -> Result<PathBuf, String> {
     let say = |s: String, k: Kind| {
         let _ = tx.send(Msg::Line(s, k));
     };
-    let (exe, root) = find_exe(src)?;
+    // `exe` is what gets read; `source` is the file in the game's folder that it belongs to
+    let (exe, root, source) = match find_exe(src) {
+        Ok((e, r)) => (e.clone(), r, e),
+        Err(e) => {
+            let Some(file) = e.strip_prefix(ps3::ENCRYPTED).and_then(|m| m.split_once('\n')).map(|m| PathBuf::from(m.1)) else { return Err(e) };
+            let Some(r) = crate::recomp::rpcs3(tx) else { return Err(e) };
+            match rpcs3_decrypt(&r, &file, tx) {
+                Ok(elf) => (elf, file.parent().and_then(game_root), file),
+                Err(why) => {
+                    say(format!("RPCS3 couldn't do it by itself: {why}"), Kind::Warn);
+                    return Err(e);
+                }
+            }
+        }
+    };
     let sfo = root.as_ref().and_then(|r| find_ci(r, "PARAM.SFO")).and_then(|f| std::fs::read(f).ok()).and_then(|d| ps3::parse_sfo(&d));
     let fname = exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let is_main = fname.to_lowercase().starts_with("eboot.");
+    let real = source.parent().and_then(main_self);
+    let is_main = fname.to_lowercase().starts_with("eboot.") || real.as_ref().is_some_and(|m| m.file_stem() == source.file_stem());
+    if let Some(m) = real.filter(|_| is_main) {
+        say(format!("EBOOT.BIN is only a small starter here: the game's program is {}", m.file_name().unwrap_or_default().to_string_lossy()), Kind::Info);
+    }
     let (mut title, id, version) = match &sfo {
         Some(s) => (s.title.clone(), s.id.clone(), s.version.clone()),
         None => (exe.file_stem().unwrap_or_default().to_string_lossy().into_owned(), String::new(), String::new()),
@@ -394,7 +471,7 @@ pub fn add_game(src: &Path, tx: &Sender<Msg>) -> Result<PathBuf, String> {
     }
     let info = serde_json::json!({
         "title": title, "id": id, "version": version, "file": fname,
-        "source": exe.to_string_lossy(), "kind": c.kind, "entry": format!("0x{:x}", c.entry), "toc": format!("0x{:x}", c.toc),
+        "source": source.to_string_lossy(), "kind": c.kind, "entry": format!("0x{:x}", c.entry), "toc": format!("0x{:x}", c.toc),
         "code_bytes": c.code_bytes, "imports": c.imports, "named_imports": c.named_imports, "libs": c.libs.len(),
         "lib_names": c.libs, "functions_found": c.functions, "syscalls": c.syscalls, "sdk": c.sdk,
     });
@@ -501,8 +578,12 @@ pub fn rpcs3_games() -> Vec<Rpcs3Game> {
         let root = if dir.is_dir() { game_root(&dir) } else { None };
         let sfo = root.as_ref().and_then(|r| find_ci(r, "PARAM.SFO")).and_then(|f| std::fs::read(f).ok()).and_then(|d| ps3::parse_sfo(&d));
         let usr = root.as_ref().and_then(|r| find_ci(r, "USRDIR"));
-        let elf = usr.as_ref().and_then(|u| find_ci(u, "EBOOT.elf"));
-        let bin = usr.as_ref().and_then(|u| find_ci(u, "EBOOT.BIN"));
+        let real = usr.as_ref().and_then(|u| main_self(u));
+        let elf = match &real {
+            Some(m) => find_ci(m.parent().unwrap(), &m.with_extension("elf").file_name().unwrap().to_string_lossy()),
+            None => usr.as_ref().and_then(|u| find_ci(u, "EBOOT.elf")),
+        };
+        let bin = real.or_else(|| usr.as_ref().and_then(|u| find_ci(u, "EBOOT.BIN")));
         let state = if root.is_none() || bin.is_none() && elf.is_none() {
             "missing"
         } else if added.contains(&id) {

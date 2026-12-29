@@ -215,6 +215,36 @@ pub fn build_runtime(tx: &Sender<Msg>, cancel: &Cancel) -> Result<(), String> {
     Ok(())
 }
 
+/// The first settings of a game's own RPCS3 folder: its title, and what a game is known to need
+pub fn first_settings(p: &Project) -> String {
+    let title = p.title.split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '\\'], "'");
+    let own = match p.id.as_str() {
+        // Gran Turismo 6
+        "BCES01893" | "BCUS98296" | "BCAS20267" | "BCJS37016" => "Core:\n  SPU Block Size: Safe\n  Accurate RSX reservation access: true\nVideo:\n  Disable ZCull Occlusion Queries: true\n  Handle RSX Memory Tiling: true\n",
+        _ => "",
+    };
+    format!("{own}Miscellaneous:\n  Window Title Format: \"{title}\"\n  Show PPU compilation hint: false\n")
+}
+
+/// Keeps RPCS3's welcome window from covering the game. `dir`: the folder with RPCS3's GuiConfigs
+pub fn no_welcome(dir: &Path) {
+    let f = dir.join("GuiConfigs/CurrentSettings.ini");
+    let old = std::fs::read_to_string(&f).unwrap_or_default();
+    let new = if old.is_empty() {
+        "[main_window]\ninfoBoxEnabledWelcome=false\n".to_string()
+    } else if old.contains("infoBoxEnabledWelcome=true") {
+        old.replace("infoBoxEnabledWelcome=true", "infoBoxEnabledWelcome=false")
+    } else if old.contains("infoBoxEnabledWelcome=") {
+        return;
+    } else if old.contains("[main_window]\n") {
+        old.replacen("[main_window]\n", "[main_window]\ninfoBoxEnabledWelcome=false\n", 1)
+    } else {
+        format!("{}\n\n[main_window]\ninfoBoxEnabledWelcome=false\n", old.trim_end())
+    };
+    let _ = std::fs::create_dir_all(dir.join("GuiConfigs"));
+    let _ = std::fs::write(f, new);
+}
+
 /// Environment for the runtime: its own config and cache folders, so it never touches RPCS3's
 fn runtime_cmd(config: &Path, cache: &Path) -> Command {
     let mut c = Command::new(runtime_bin());
@@ -268,9 +298,9 @@ pub fn build_game(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<Path
     }
     let cfg = config.join("config.yml");
     if !cfg.exists() {
-        let title = p.title.replace('"', "'");
-        std::fs::write(&cfg, format!("Miscellaneous:\n  Window Title Format: \"{title}\"\n  Show PPU compilation hint: false\n")).map_err(|e| e.to_string())?;
+        std::fs::write(&cfg, first_settings(p)).map_err(|e| e.to_string())?;
     }
+    no_welcome(&config);
     let _ = std::fs::copy(p.dir.join("icon.png"), dir.join("icon.png"));
     let _ = std::fs::copy(p.dir.join("pic.png"), dir.join("background.png"));
     let rt = runtime_bin();
@@ -350,6 +380,7 @@ pub fn play(p: &Project, windowed: bool) -> Result<(), String> {
     if !ps.exists() {
         return Err("build the native game first".into());
     }
+    no_welcome(&game_dir(p).join("data/rpcs3"));
     let mut c = Command::new(&ps);
     if windowed {
         c.env("PS3_WINDOWED", "1");

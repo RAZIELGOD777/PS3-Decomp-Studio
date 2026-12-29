@@ -9,9 +9,11 @@ Turn a PS3 game into readable C, then browse it: hover over a function name to p
    - pick it from **RPCS3 games**, which lists every game in RPCS3 and shows which ones still need decrypting;
    - add one file (`EBOOT.elf`, a `.prx`, or a debug `EBOOT.BIN`), or drop it on the window.
 
-   **Encrypted games:** retail PS3 games are encrypted. When you add one, the Studio shows the steps:
-   open RPCS3, choose **Utilities > Decrypt PS3 Binaries**, and pick the file it shows you (**Copy path** helps).
-   RPCS3 writes `EBOOT.elf` next to `EBOOT.BIN`. Then press **Check again**. The Studio never decrypts anything itself.
+   **Encrypted games:** retail PS3 games are encrypted. When you add one, the Studio lets RPCS3 decrypt a copy of
+   the game's program; your game folder is only read. If RPCS3 isn't there or can't do it, the Studio shows the steps
+   to do it by hand: open RPCS3, choose **Utilities > Decrypt PS3 Binaries**, pick the file it shows you
+   (**Copy path** helps), then press **Check again**. The Studio itself never decrypts anything and holds no keys.
+   In some games `EBOOT.BIN` is only a small starter (Gran Turismo 6): the Studio then takes the real program beside it.
 
 2. When you add a game, the Studio reads its Cell PPU executable:
    - its **function table** (`.opd`), which lists every function, so nothing has to be guessed;
@@ -53,6 +55,18 @@ Neither builds into the game: they are Ghidra's guesses, written in another lang
 - Each game keeps its own settings, saves and compiled code in its `data/` folder. The game files stay where they are, and the runtime plays your original `EBOOT.BIN`.
 
 ## Export a Windows .exe
+
+**Build from source** compiles the decompiled C in `decomp/src` with clang, with your changes in it, and lists every function the compiler refuses, with file and line. In the six games tested, 99.6 to 99.9 % of the functions compile. It was only tested on Linux. The result is `build-source/game.a`, a library of compiled functions. It isn't a playable game: the C is Ghidra's guess, and the PS3's system, graphics chip and SPU programs aren't in it. Needs clang and llvm.
+
+To change a game and play it, use a game with a port (**Recompile to .exe**): **Open its C++ source** shows the code its .exe is made of. Change it and press **Recompile again**.
+
+**Export AppImage** (Linux) on a game's page makes one file, `~/Games/PS3 Native/Linux/<game>.AppImage`, that starts the game with a double-click. Inside are RPCS3's official Linux build and the PS3 system software you installed in the Studio.
+
+- **Export AppImage** leaves the game files out: at the first start it asks for your game folder and remembers it.
+- **Export AppImage + game files** puts the game in too, so the one file is complete.
+- Settings, saves and compiled code go to `~/.local/share/ps3-appimage/<game>`. Options: `--window`, `--game FOLDER`, `--installfw PS3UPDAT.PUP`.
+- The first start takes longer, because the game's code and RPCS3's graphics programs are compiled for that PC.
+- It runs the original game program in RPCS3; it isn't built from the decompiled C code. It needs an x86-64 PC with Vulkan. For your own use only: don't share AppImages with the system software or a game in them.
 
 **Export .exe** on a game's page makes `~/Games/PS3 Native/Windows/<game>` with the game's own program, `<game>.exe`, with its icon. Copy the whole folder to a Windows PC and start the .exe.
 
@@ -111,6 +125,9 @@ Ghidra can't use a project inside a hidden folder (one whose name starts with a 
 ps3-decomp-studio --add <game folder or file>
 ps3-decomp-studio --decompile <game folder, file or project folder>
 ps3-decomp-studio --export <project folder>      (write the C again)
+ps3-decomp-studio --build-source <project folder>          (compile the decompiled C, with a report)
+ps3-decomp-studio --export-appimage <project folder>       (one AppImage file for Linux)
+ps3-decomp-studio --export-appimage-full <project folder>  (the same with the game files)
 ps3-decomp-studio --export-exe <project folder>       (a Windows folder with <game>.exe)
 ps3-decomp-studio --export-exe-full <project folder>  (the same with the game files)
 ps3-decomp-studio --recompile <project folder> --accept-microsoft-license  (a real .exe, Demon's Souls and Apache: Air Assault)

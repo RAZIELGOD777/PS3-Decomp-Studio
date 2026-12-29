@@ -643,7 +643,7 @@ index 36a6e34b..cc35aff0 100644
                          /* Per-component select gated by the CC sign test.
                           * A real select, not lerp(dst, _v, mask): lerp is
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
-index 43865bb4..6d50c319 100644
+index 43865bb4..fcec286b 100644
 --- a/libs/video/rsx_live_draw.c
 +++ b/libs/video/rsx_live_draw.c
 @@ -22,7 +22,7 @@
@@ -714,7 +714,59 @@ index 43865bb4..6d50c319 100644
      int xbox_idx;       /* texture pack slot of its Xbox button icons (<dir>\xbox), -1 none (fix 163) */
  } texcache_t;
  typedef struct {
-@@ -2900,6 +2907,7 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
+@@ -1695,9 +1702,23 @@ static D3D12_TEXTURE_ADDRESS_MODE gcm_wrap(u32 w)
+     }
+ }
+ 
++/* Does this sampler read the border colour (wrap mode 4 in U, V or W)? */
++static int sampler_has_border(const rsx_dsp_texture* t)
++{
++    return (t->wrap & 0xF) == 4 || ((t->wrap >> 8) & 0xF) == 4 || ((t->wrap >> 16) & 0xF) == 4;
++}
++
+ static D3D12_SAMPLER_DESC decode_sampler(const rsx_dsp_texture* t)
+ {
+     D3D12_SAMPLER_DESC sd = {0};
++    /* TEX_BORDER_COLOR (A8R8G8B8). It was left out, so every border was black: Apache's ground shadow map has a
++     * white border (= lit), and all ground beyond the map lay in half shadow. */
++    if (sampler_has_border(t)) {
++        sd.BorderColor[0] = (float)((t->border_color >> 16) & 0xFF) / 255.0f;
++        sd.BorderColor[1] = (float)((t->border_color >> 8) & 0xFF) / 255.0f;
++        sd.BorderColor[2] = (float)(t->border_color & 0xFF) / 255.0f;
++        sd.BorderColor[3] = (float)(t->border_color >> 24) / 255.0f;
++    }
+     const u32 minf = (t->filter >> 16) & 0x7;
+     const u32 magf = (t->filter >> 24) & 0x7;
+     const int min_linear = (minf == 2 || minf == 4 || minf == 6);
+@@ -1758,6 +1779,18 @@ static D3D12_SAMPLER_DESC decode_sampler(const rsx_dsp_texture* t)
+  * they decode alike. The previous key kept wrap bits 0-11 (U and V, none of W at bits 16-19) and shifted the 21-bit
+  * LOD field of control0 left by 18, which drops its top seven bits: min LOD (control0 bits 19-30) above bit 20
+  * and the W address mode were lost, so states differing only there reused another state's descriptor. */
++static u64 sampler_border_index(const rsx_dsp_texture* t)
++{
++    /* the border colours seen so far, numbered from 1: 32 bits of colour do not fit into the key */
++    static u32 seen[4095];
++    static u32 n;
++    if (!sampler_has_border(t)) return 0;
++    for (u32 i = 0; i < n; i++) if (seen[i] == t->border_color) return i + 1;
++    if (n == 4095) return 4095;
++    seen[n++] = t->border_color;
++    if (n <= 16) fprintf(stderr, "[live-draw] texture border colour %08X (wrap %06X, texture %X)\n", t->border_color, t->wrap & 0xFFFFFF, t->offset);
++    return n;
++}
+ static u64 sampler_key(const rsx_dsp_texture* t)
+ {
+     const u64 minf    = (t->filter >> 16) & 0x7;
+@@ -1769,7 +1802,7 @@ static u64 sampler_key(const rsx_dsp_texture* t)
+     const u64 min_lod = (t->control0 >> 19) & 0xFFF;
+     const u64 aniso   = (t->control0 >> 4) & 0x7;   /* fix 149; bits 42-46 belong to sampler_slot_tp */
+     return minf | (magf << 3) | (wrap_u << 6) | (wrap_v << 10) | (wrap_w << 14) | (max_lod << 18) | (min_lod << 30) |
+-           (aniso << 48);
++           (aniso << 48) | (sampler_border_index(t) << 51);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -2900,6 +2933,7 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
          break;
      }
      case TEX_FMT_DEPTH24_D8: s[0] = 255; s[1] = s[2] = s[3] = p[0]; break;
@@ -722,7 +774,7 @@ index 43865bb4..6d50c319 100644
      default: s[0] = p[0]; s[1] = p[1]; s[2] = p[2]; s[3] = p[3]; break;
      }
      d[0] = remap_comp(s, remap, 1);
-@@ -3275,11 +3283,16 @@ static u32 texture_source_span(const rsx_dsp_texture* t)
+@@ -3275,11 +3309,16 @@ static u32 texture_source_span(const rsx_dsp_texture* t)
      case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: texel_size = 8; break;
      case TEX_FMT_A8R8G8B8:
      case TEX_FMT_DEPTH24_D8: texel_size = 4; break;
@@ -740,7 +792,7 @@ index 43865bb4..6d50c319 100644
      u32 n_mips = t->mipmaps ? t->mipmaps : 1;
      if (n_mips > 14) n_mips = 14;
      /* A pitch-linear (LN) texture cannot carry a mip chain -- the RSX samples
-@@ -3441,8 +3454,109 @@ static int ld_tex_adaptive(void)
+@@ -3441,8 +3480,109 @@ static int ld_tex_adaptive(void)
      return on;
  }
  
@@ -850,7 +902,7 @@ index 43865bb4..6d50c319 100644
      const u32 base_fmt = ld_tex_base_fmt(t->format);
      const int linear = (t->format & TEX_FMT_LINEAR) != 0;
      const u32 w = t->width, h = t->height;
-@@ -3531,6 +3645,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
+@@ -3531,6 +3671,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
      case TEX_FMT_G8B8: texel_size = 2; break;
      case TEX_FMT_A8R8G8B8:
      case TEX_FMT_DEPTH24_D8: texel_size = 4; break;
@@ -858,7 +910,7 @@ index 43865bb4..6d50c319 100644
      case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: texel_size = 8; break;
      default: return NULL;
      }
-@@ -6440,6 +6555,7 @@ static int zdepth_snapshot(u32 slot)
+@@ -6440,6 +6581,7 @@ static int zdepth_snapshot(u32 slot)
   * the read fell through to guest VRAM and the blur covered the whole screen (NOTES fix 22).
   * This packs the R32F snapshot into those bytes (stencil 0) with a compute pass, once per depth
   * write. Returns the SRV slot, or 0. LD_DEPTH_AS_COLOR=0 = old behaviour. */
@@ -866,7 +918,7 @@ index 43865bb4..6d50c319 100644
  static u32 zdepth_argb(u32 i)
  {
      zdepth_t* z = &g.zdepths[i];
-@@ -6461,6 +6577,7 @@ static u32 zdepth_argb(u32 i)
+@@ -6461,6 +6603,7 @@ static u32 zdepth_argb(u32 i)
          }
          z->argb_w = z->snapshot_w; z->argb_h = z->snapshot_h;
          srv_write(SRV_ZARGB_BASE + i, z->argb);
@@ -874,7 +926,7 @@ index 43865bb4..6d50c319 100644
          D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
          ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
          ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-@@ -6513,6 +6630,29 @@ static u32 zdepth_argb(u32 i)
+@@ -6513,6 +6656,29 @@ static u32 zdepth_argb(u32 i)
      return SRV_ZARGB_BASE + i;
  }
  
@@ -904,7 +956,7 @@ index 43865bb4..6d50c319 100644
  /* ---------------------------------------------------------------------------
   * PSO cache (VP+FP+render-state keyed)
   * -----------------------------------------------------------------------*/
-@@ -8377,6 +8517,21 @@ static ID3D12PipelineState* get_pso(
+@@ -8377,6 +8543,21 @@ static ID3D12PipelineState* get_pso(
          if (tex[unit].enabled && tex[unit].cubemap)
              cube_mask |= 1u << unit;
      }
@@ -926,7 +978,7 @@ index 43865bb4..6d50c319 100644
      const u32 vtex_mask = vertex_texture_mask();
      const u32 txl_mask = vpm.txl;
      if (txl_mask && !(txl_mask & vtex_mask)) {
-@@ -8558,6 +8713,7 @@ static ID3D12PipelineState* get_pso(
+@@ -8558,6 +8739,7 @@ static ID3D12PipelineState* get_pso(
      const u32 fp_ctrl_key = fp_ctrl & 0x4Eu;   /* 32-bit exports, depth export */
      key = fnv1a(&fp_ctrl_key, sizeof(fp_ctrl_key), key);
      key = fnv1a(&cube_mask, sizeof(cube_mask), key);
@@ -934,7 +986,7 @@ index 43865bb4..6d50c319 100644
      key = fnv1a(&vtex_mask, sizeof(vtex_mask), key);
      /* Depth-texture comparison (Demon's Souls NOTES fix 70). A shadow map is a depth texture whose
       * TEXTURE_ADDRESS zfunc asks the RSX to compare the stored depth with the lookup's reference
-@@ -8584,7 +8740,7 @@ static ID3D12PipelineState* get_pso(
+@@ -8584,7 +8766,7 @@ static ID3D12PipelineState* get_pso(
             * texture, or a D24 one that will be read from guest memory, keeps raw sampling. */
            if (shadow[u].enabled == 1) {
                int snap = 0;
@@ -943,7 +995,7 @@ index 43865bb4..6d50c319 100644
                    for (u32 zi = 0; zi < g.n_zdepths; zi++)
                        if (g.zdepths[zi].location == t.location && g.zdepths[zi].offset == t.offset &&
                            (g.zdepths[zi].had_write || g.zdepths[zi].snapshot_valid)) {
-@@ -8667,8 +8823,7 @@ static ID3D12PipelineState* get_pso(
+@@ -8667,8 +8849,7 @@ static ID3D12PipelineState* get_pso(
           * coordinates address the resource, so divide by its size: a texture
           * smaller than the zeta then reads its top-left corner, as it does in
           * VRAM, instead of a stretched copy of the whole depth buffer. */
@@ -953,7 +1005,7 @@ index 43865bb4..6d50c319 100644
              for (u32 zi = 0; zi < g.n_zdepths; zi++) {
                  const zdepth_t* z = &g.zdepths[zi];
                  if (z->location != ut.location || z->offset != ut.offset)
-@@ -8781,14 +8936,18 @@ static ID3D12PipelineState* get_pso(
+@@ -8781,14 +8962,18 @@ static ID3D12PipelineState* get_pso(
      u32 decompiled_constant_count = 0;
      int fi;
      if (ld_fp_constants_buffered()) {
@@ -974,7 +1026,7 @@ index 43865bb4..6d50c319 100644
              static u32 said;
              if (PS3_LOG_FIRST(said, 8))
                  fprintf(stderr, "[shadow] comparison not translatable for fp 0x%08X -- raw depth\n", fp_off);
-@@ -8805,7 +8964,7 @@ static ID3D12PipelineState* get_pso(
+@@ -8805,7 +8990,7 @@ static ID3D12PipelineState* get_pso(
              fi = -1;
          if (fi > 0) {
              const int np = rsx_fp_apply_unnorm_scale(
@@ -983,7 +1035,7 @@ index 43865bb4..6d50c319 100644
              { static int n = 0;
                if (PS3_LOG_FIRST(n, 8))
                    fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
-@@ -8813,6 +8972,7 @@ static ID3D12PipelineState* get_pso(
+@@ -8813,6 +8998,7 @@ static ID3D12PipelineState* get_pso(
                            unnorm_mask, cube_mask, unnorm_dim[0][0],
                            unnorm_dim[0][1], np); }
              if (np < 0) fi = -1;
@@ -991,7 +1043,7 @@ index 43865bb4..6d50c319 100644
          }
      } else {
          fi = rsx_fp_decompile_ex(
-@@ -8935,6 +9095,23 @@ static ID3D12PipelineState* get_pso(
+@@ -8935,6 +9121,23 @@ static ID3D12PipelineState* get_pso(
          f = fopen(fn, "wb"); if (f) { fputs(fi > 0 ? ps_hlsl : "<fp fail>", f); fclose(f); }
          snprintf(fn, sizeof fn, "%s/hlsl_fp%u_%08X.vs.txt", hd, fp_loc, fp_off);
          f = fopen(fn, "wb"); if (f) { fputs(vi > 0 ? vs_hlsl : "<vp fail>", f); fclose(f); }
@@ -1015,7 +1067,7 @@ index 43865bb4..6d50c319 100644
        } }
      int ld_needs_fxc = 0;
      if (vi > 0 && fi > 0 && ld_pso_async_on() &&
-@@ -10491,8 +10668,39 @@ static unsigned s_cap_calls;
+@@ -10491,8 +10694,39 @@ static unsigned s_cap_calls;
  static char s_cap_csv[MAX_PATH * 2];   /* this capture's draw log */
  static int s_cap_state;    /* 1 = armed (starts at the next present), 2 = recording this present interval */
  static char s_cap_sub[MAX_PATH];
@@ -1055,7 +1107,17 @@ index 43865bb4..6d50c319 100644
      if (s_cap_dir == (const char*)-1) s_cap_dir = getenv("LD_F12_CAPTURE");
      if (!s_cap_dir) return;
      if (s_cap_state == 2) { s_cap_state = 0; if (s_csv_file) fflush(s_csv_file);
-@@ -10646,6 +10854,12 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
+@@ -10508,6 +10742,9 @@ static void ld_capture_poll(void)
+     int timed = 0;
+     for (int k = 0; k < n_at; k++) if (at[k] >= 0 && g_ld_frames + 1 == (u32)at[k]) timed = 1;
+     if (g_ld_cap_req && g_ld_frames + 1 >= g_ld_cap_req) { timed = 1; g_ld_cap_req = 0; }
++    /* a file named "now" in the capture folder asks for the same (it is deleted) */
++    static char now_file[MAX_PATH]; if (!now_file[0]) snprintf(now_file, sizeof now_file, "%s\\now", s_cap_dir);
++    if (!s_cap_state && (g_ld_frames & 7u) == 0 && DeleteFileA(now_file)) timed = 1;
+     if ((down && !was_down) || timed) {
+         DWORD pid = 0;
+         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+@@ -10646,6 +10883,12 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
      u64 attr_hash[16];
      const u64 decoded_hash = live_decoded_vertex_hash(attr_hash);
      u32 active_attr_mask = 0;
@@ -1068,7 +1130,7 @@ index 43865bb4..6d50c319 100644
      for (u32 attr = 0; attr < 16; attr++)
          if (dc.fetch_plan.attr[attr].desc.type &&
              dc.fetch_plan.attr[attr].desc.size)
-@@ -10689,6 +10903,26 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
+@@ -10689,6 +10932,26 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
      /* The fragment program (LD_HLSL_DUMP's hlsl_fp<loc>_<off> files). */
      { u32 fl = 0; const u32 fo = rsx_dsp_fragment_program(&g.rsx, &fl);
        fprintf(file, "fp=%u_%08X ", fl, fo); }
@@ -1095,7 +1157,7 @@ index 43865bb4..6d50c319 100644
      fprintf(file, "sc=%08X/%08X ", rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL), rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL));
      if (rs.stencil_enable)
          fprintf(file, "st=%X/%X/%X/%X/%X/%X ref=%X ", rs.s_func, rs.s_func_mask, rs.s_write_mask, rs.s_fail, rs.s_zfail, rs.s_zpass, rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC + 4));
-@@ -11863,6 +12097,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11863,6 +12126,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              return;
          }
      }
@@ -1103,7 +1165,7 @@ index 43865bb4..6d50c319 100644
      if (!pso) {
  #if defined(YZ_PERF_PROFILE)
          ld_profile_note_rejected_pso();
-@@ -12133,7 +12368,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -12133,7 +12397,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
           * depth read: try the zeta first. Before, the colour surface at the
           * same address was taken (zeros). */
          int zeta_pref = 0;
@@ -1112,7 +1174,7 @@ index 43865bb4..6d50c319 100644
              for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
                      g.zdepths[i].offset == t.offset &&
-@@ -12272,7 +12507,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -12272,7 +12536,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                    fprintf(stderr, "\n");
                }
            } }
@@ -1121,7 +1183,7 @@ index 43865bb4..6d50c319 100644
              static u32 n_dbg = 0;
              if (PS3_LOG_FIRST(n_dbg, 24)) {
                  fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
-@@ -12325,7 +12560,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -12325,7 +12589,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              /* Mirror the replay-proven depth-RT contract: address and format
               * must match, and the pass must have executed a depth-writing draw.
               * Clear-only zetas intentionally fall through to guest VRAM. */
@@ -1130,7 +1192,7 @@ index 43865bb4..6d50c319 100644
                  for (u32 i = 0; i < g.n_zdepths; i++)
                      if (g.zdepths[i].location == t.location &&
                          g.zdepths[i].offset == t.offset &&
-@@ -12363,6 +12598,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -12363,6 +12627,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                          (current_zslot != 1 + i || self_zeta_read) &&
                          (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
                          argb_slot = zdepth_argb(i);
@@ -1138,7 +1200,7 @@ index 43865bb4..6d50c319 100644
                          break;
                      }
              if (argb_slot) {
-@@ -14125,7 +14361,7 @@ static FILE* g_ld_record_to;
+@@ -14125,7 +14390,7 @@ static FILE* g_ld_record_to;
   * reused them for block headers, its free lists picked up luminance floats as links (-11.8 =
   * 0xC13CED98) and it overwrote live data -- the final-copy quad at local 0xD0 (black screen), vertex
   * buffers (stretched triangles). NOTES fix 31. */
@@ -1147,7 +1209,7 @@ index 43865bb4..6d50c319 100644
      g_ld_wb[MAX_SURFACES];
  static int ld_wb_pending(u32 i) { return i < MAX_SURFACES && g_ld_wb[i].pending; }
  static int ld_wb_on(void)
-@@ -14134,6 +14370,28 @@ static int ld_wb_on(void)
+@@ -14134,6 +14399,28 @@ static int ld_wb_on(void)
      if (on < 0) { const char* e = getenv("LD_RT_WRITEBACK"); on = (e && e[0] == '0') ? 0 : 1; }
      return on;
  }
@@ -1176,7 +1238,7 @@ index 43865bb4..6d50c319 100644
  /* Record surface i's copy if it is a write-back target rendered since its last
   * one; 1 if a copy was recorded. */
  static int ld_rt_writeback_record_one(u32 i)
-@@ -14145,8 +14403,9 @@ static int ld_rt_writeback_record_one(u32 i)
+@@ -14145,8 +14432,9 @@ static int ld_rt_writeback_record_one(u32 i)
      {
          surface_t* sf = &g.surfaces[i];
          const u32 texel = sf->fmt == DXGI_FORMAT_R32_FLOAT ? 4u :
@@ -1188,7 +1250,7 @@ index 43865bb4..6d50c319 100644
          if (g_ld_wb[i].rb && g_ld_wb[i].wgen == sf->swin_wgen) return 0;   /* not rendered since */
          const u32 pitch = (sf->w * texel + 255) & ~255u;
          const u32 size = pitch * sf->h;
-@@ -14186,6 +14445,7 @@ static int ld_rt_writeback_record_one(u32 i)
+@@ -14186,6 +14474,7 @@ static int ld_rt_writeback_record_one(u32 i)
          g_ld_wb[i].location = sf->location; g_ld_wb[i].offset = sf->offset;
          g_ld_wb[i].guest_pitch = sf->pitch ? sf->pitch : sf->w * texel;
          g_ld_wb[i].wgen = sf->swin_wgen;
@@ -1196,7 +1258,7 @@ index 43865bb4..6d50c319 100644
          g_ld_wb[i].pending = 1;
      }
      return 1;
-@@ -14216,7 +14476,8 @@ static void ld_rt_writeback_commit(void)
+@@ -14216,7 +14505,8 @@ static void ld_rt_writeback_commit(void)
              const u32* srow = (const u32*)(px + (SIZE_T)y * g_ld_wb[i].pitch);
              u8* drow = gp + (SIZE_T)y * g_ld_wb[i].guest_pitch;
              for (u32 k = 0; k < row / 4u; k++) {
@@ -1206,7 +1268,7 @@ index 43865bb4..6d50c319 100644
                  drow[k * 4 + 0] = (u8)(v >> 24); drow[k * 4 + 1] = (u8)(v >> 16);
                  drow[k * 4 + 2] = (u8)(v >> 8);  drow[k * 4 + 3] = (u8)v;
              }
-@@ -14236,6 +14497,18 @@ static void ld_rt_writeback_commit(void)
+@@ -14236,6 +14526,18 @@ static void ld_rt_writeback_commit(void)
      }
  }
  

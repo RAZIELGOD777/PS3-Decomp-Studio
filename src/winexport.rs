@@ -8,7 +8,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 
-const RELEASE: &str = "https://api.github.com/repos/RPCS3/rpcs3-binaries-win/releases/latest";
 /// built from assets/launcher.c; each game's icon and name are put in when it is exported
 const LAUNCHER_EXE: &[u8] = include_bytes!("../assets/launcher.exe");
 
@@ -54,6 +53,24 @@ fn sh(c: &mut Command, what: &str) -> Result<String, String> {
     }
 }
 
+/// The files of a GitHub project's newest release that has one ending in `end`. The newest release has none
+/// for the first minutes, while its files are still being uploaded.
+pub fn release(repo: &str, end: &str) -> Result<Vec<serde_json::Value>, String> {
+    let ask = |what: &str| -> Result<serde_json::Value, String> {
+        let url = format!("https://api.github.com/repos/{repo}/releases{what}");
+        serde_json::from_str(&sh(Command::new("curl").args(["-sSfL", "-m", "60", "-A", "ps3-decomp-studio", &url]), "Looking up RPCS3's newest build")?).map_err(|e| e.to_string())
+    };
+    let files = |r: &serde_json::Value| -> Option<Vec<serde_json::Value>> {
+        r["assets"].as_array().filter(|a| a.iter().any(|f| f["name"].as_str().is_some_and(|n| n.ends_with(end)))).cloned()
+    };
+    if let Some(f) = files(&ask("/latest")?) {
+        return Ok(f);
+    }
+    let mut all = ask("?per_page=100")?.as_array().cloned().unwrap_or_default();
+    all.sort_by_key(|r| std::cmp::Reverse(r["published_at"].as_str().unwrap_or("").to_string()));
+    all.iter().find_map(files).ok_or(format!("{repo} has no build to download"))
+}
+
 /// RPCS3's Windows build, downloaded once and checked against its published sha256
 pub fn windows_runtime(tx: &Sender<Msg>) -> Result<PathBuf, String> {
     let base = base();
@@ -63,10 +80,9 @@ pub fn windows_runtime(tx: &Sender<Msg>) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     say(tx, "Downloading RPCS3's official Windows build (once, about 40 MB)", Kind::Info);
-    let list = sh(Command::new("curl").args(["-sSfL", "-m", "60", "-A", "ps3-decomp-studio", RELEASE]), "Looking up RPCS3's newest Windows build")?;
-    let v: serde_json::Value = serde_json::from_str(&list).map_err(|e| e.to_string())?;
+    let assets = release("RPCS3/rpcs3-binaries-win", ".7z")?;
     let url = |end: &str| {
-        v["assets"].as_array().into_iter().flatten().filter_map(|a| a["browser_download_url"].as_str())
+        assets.iter().filter_map(|a| a["browser_download_url"].as_str())
             .find(|u| u.starts_with("https://github.com/RPCS3/") && u.ends_with(end)).map(str::to_string)
     };
     let pack = url("_win64_msvc.7z").or_else(|| url("_win64.7z")).ok_or("RPCS3's release has no Windows build")?;
@@ -93,7 +109,7 @@ pub fn windows_runtime(tx: &Sender<Msg>) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn sha256(f: &Path) -> Result<String, String> {
+pub fn sha256(f: &Path) -> Result<String, String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     std::io::copy(&mut std::fs::File::open(f).map_err(|e| e.to_string())?, &mut h).map_err(|e| e.to_string())?;
@@ -126,7 +142,7 @@ pub fn install_firmware(pup: &Path, tx: &Sender<Msg>, cancel: &Cancel) -> Result
     Err("the system software didn't install: make sure the file is PS3UPDAT.PUP from PlayStation's site, and that Microsoft's Visual C++ Redistributable (x64) is installed".into())
 }
 
-fn total(d: &Path) -> u64 {
+pub fn total(d: &Path) -> u64 {
     std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| {
         let p = e.path();
         if p.is_dir() { total(&p) } else { p.metadata().map(|m| m.len()).unwrap_or(0) }
@@ -153,6 +169,17 @@ fn copy_tree(from: &Path, to: &Path, cancel: &Cancel, done: &mut u64, step: &mut
         }
     }
     Ok(())
+}
+
+/// the game's picture as a square PNG
+pub fn square(png: &Path, side: u32) -> Result<Vec<u8>, String> {
+    let im = image::open(png).map_err(|e| e.to_string())?.to_rgba8();
+    let s = im.width().max(im.height()).max(1);
+    let mut sq = image::RgbaImage::new(s, s);
+    image::imageops::overlay(&mut sq, &im, ((s - im.width()) / 2) as i64, ((s - im.height()) / 2) as i64);
+    let mut data = std::io::Cursor::new(vec![]);
+    image::imageops::resize(&sq, side, side, image::imageops::FilterType::Lanczos3).write_to(&mut data, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(data.into_inner())
 }
 
 /// the game's picture as a Windows icon (a square PNG inside an .ico)
@@ -212,8 +239,9 @@ pub fn export(p: &Project, with_game: bool, tx: &Sender<Msg>, cancel: &Cancel) -
     std::fs::create_dir_all(own.join("config")).map_err(|e| e.to_string())?;
     let cfg = own.join("config/config.yml");
     if !cfg.exists() {
-        std::fs::write(&cfg, format!("Miscellaneous:\n  Window Title Format: \"{}\"\n  Show PPU compilation hint: false\n", p.title.replace(['"', '\\'], "'"))).map_err(|e| e.to_string())?;
+        std::fs::write(&cfg, native::first_settings(p)).map_err(|e| e.to_string())?;
     }
+    native::no_welcome(&own);
     let fw = native::firmware_ready();
     if fw {
         copy_tree(&native::firmware_dir(), &own.join("dev_flash"), cancel, &mut 0, &mut |_| {})?;
