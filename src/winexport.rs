@@ -55,7 +55,7 @@ fn sh(c: &mut Command, what: &str) -> Result<String, String> {
 }
 
 /// RPCS3's Windows build, downloaded once and checked against its published sha256
-fn windows_runtime(tx: &Sender<Msg>) -> Result<PathBuf, String> {
+pub fn windows_runtime(tx: &Sender<Msg>) -> Result<PathBuf, String> {
     let base = base();
     let dir = base.join("rpcs3");
     if dir.join("rpcs3.exe").exists() {

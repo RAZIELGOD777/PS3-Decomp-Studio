@@ -1,6 +1,6 @@
 [package]
 name = "ps3-decomp-studio"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "PS3 Decomp Studio: decompile your decrypted PS3 games to C with Ghidra and browse the result"
 license = "GPL-3.0-or-later"

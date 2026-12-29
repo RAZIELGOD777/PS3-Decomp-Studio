@@ -23,6 +23,8 @@ pub struct Port {
     /// the version this Studio was tested with
     commit: &'static str,
     exe: &'static str,
+    /// a port of the Studio's own: its files, put into the folder of that name. From `repo` it takes only the setup tools.
+    own: Option<(&'static str, &'static [(&'static str, &'static [u8])])>,
 }
 const PORTS: &[Port] = &[Port {
     ids: &["BLUS30443", "BLES00932", "BCAS20071", "BCJS30022"],
@@ -31,7 +33,27 @@ const PORTS: &[Port] = &[Port {
     repo: "timboat/demons-souls-recomp",
     commit: "b91bb06fc404ee218a3437d57757f687f19477ec",
     exe: "port/build_opt/DemonsSoulsRecomp.exe",
+    own: None,
+}, Port {
+    ids: &["BLUS30555"],
+    folder: "Apache",
+    page: "https://github.com/RAZIELGOD777/PS3-Decomp-Studio",
+    repo: "timboat/demons-souls-recomp",
+    commit: "b91bb06fc404ee218a3437d57757f687f19477ec",
+    exe: "build/ApacheRecomp.exe",
+    own: Some(("apache", &[
+        ("run.py", include_bytes!("../ports/apache/run.py")),
+        ("ps3recomp-apache.patch", include_bytes!("../ports/apache/ps3recomp-apache.patch")),
+        ("CMakeLists.txt", include_bytes!("../ports/apache/CMakeLists.txt")),
+        ("stubs.cpp", include_bytes!("../ports/apache/stubs.cpp")),
+        ("settings.cpp", include_bytes!("../ports/apache/settings.cpp")),
+        ("find_jobs.py", include_bytes!("../ports/apache/find_jobs.py")),
+        ("post_lift.py", include_bytes!("../ports/apache/post_lift.py")),
+        ("fmod_modules.py", include_bytes!("../ports/apache/fmod_modules.py")),
+    ])),
 }];
+/// what a port of the Studio's own needs from the repository: the compiler setup and the general ps3recomp fixes
+const TOOLS: &[&str] = &["setup", "tools/lift_spurs_jobs.py", "patches/ps3recomp-local.patch", "patches/lifted-code.patch", "LICENSE"];
 
 pub fn port(p: &Project) -> Option<&'static Port> {
     PORTS.iter().find(|q| q.ids.contains(&p.id.as_str()))
@@ -98,7 +120,7 @@ fn has(cmd: &str) -> bool {
 /// The port's files at the tested version (the archive GitHub makes of that commit)
 fn fetch(q: &Port, d: &Path, tx: &Sender<Msg>, cancel: &Cancel) -> Result<(), String> {
     if d.join("setup/run.py").exists() {
-        return Ok(());
+        return own_files(q, d);
     }
     if d.exists() && std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some()) {
         return Err(format!("{} has other files in it: move them away first", d.display()));
@@ -121,9 +143,49 @@ fn fetch(q: &Port, d: &Path, tx: &Sender<Msg>, cancel: &Cancel) -> Result<(), St
         return Err("the port's download is incomplete: try again".into());
     }
     let _ = std::fs::remove_dir(d);
-    std::fs::rename(&part, d).map_err(|e| e.to_string())?;
+    if q.own.is_some() {
+        let few = up.join(format!("{}.few", q.folder));
+        let _ = std::fs::remove_dir_all(&few);
+        for t in TOOLS {
+            let to = few.join(t);
+            std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::rename(part.join(t), &to).map_err(|e| format!("{t}: {e}"))?;
+        }
+        std::fs::rename(&few, d).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&part);
+    } else {
+        std::fs::rename(&part, d).map_err(|e| e.to_string())?;
+    }
     let _ = std::fs::remove_file(&pack);
+    own_files(q, d)
+}
+
+/// Writes the files of the Studio's own port. A file that is the same stays untouched, so it isn't compiled again.
+fn own_files(q: &Port, d: &Path) -> Result<(), String> {
+    let Some((folder, files)) = q.own else { return Ok(()) };
+    std::fs::create_dir_all(d.join(folder)).map_err(|e| e.to_string())?;
+    for (n, data) in files {
+        let f = d.join(folder).join(n);
+        if std::fs::read(&f).ok().as_deref() != Some(*data) {
+            std::fs::write(&f, data).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+    }
     Ok(())
+}
+
+/// RPCS3 itself, to unpack a game's encrypted data archives: the Studio's own runtime, else the installed one
+fn rpcs3(tx: &Sender<Msg>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return winexport::windows_runtime(tx).ok().map(|d| d.join("rpcs3.exe"));
+    }
+    if native::runtime_ready() {
+        return Some(native::runtime_bin());
+    }
+    jobs::rpcs3_command().map(|c| PathBuf::from(c.get_program()))
+}
+/// The PS3 system software: the Studio's own copy, else the one installed in RPCS3
+fn firmware() -> Option<PathBuf> {
+    [native::firmware_dir(), jobs::home().join(".config/rpcs3/dev_flash")].into_iter().find(|d| d.join("sys/external/flashMP3.pic").exists())
 }
 
 /// Python to run the installer with, and a folder with git for PATH. Windows: portable ones inside the port's folder.
@@ -169,11 +231,22 @@ pub fn recompile(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathB
     }
     let disc = root.parent().unwrap();
     let _ = tx.send(Msg::Stage("Recompiling the game to an .exe".into()));
-    say(tx, "The game's own code is translated to C and compiled. The first time takes 10 to 40 minutes and about 25 GB of space.", Kind::Info);
+    say(tx, if q.own.is_some() { "The game's own code is translated to C and compiled. The first time takes 5 to 40 minutes and about 5 GB of space." } else { "The game's own code is translated to C and compiled. The first time takes 10 to 40 minutes and about 25 GB of space." }, Kind::Info);
     fetch(q, &d, tx, cancel)?;
     let (py, git) = helpers(&d, tx, cancel)?;
     let mut c = Command::new(py);
-    c.args(["-I", "-X", "utf8", "-u"]).arg(d.join("setup/run.py")).args(["install", "--update", "no", "--accept-microsoft-license", "--progress", "jsonl", "--image"]).arg(disc);
+    c.args(["-I", "-X", "utf8", "-u"]);
+    if let Some((folder, _)) = q.own {
+        c.arg(d.join(folder).join("run.py")).arg("--image").arg(disc);
+        if let Some(f) = firmware() {
+            c.arg("--flash").arg(f);
+        }
+        if let Some(r) = rpcs3(tx) {
+            c.arg("--rpcs3").arg(r);
+        }
+    } else {
+        c.arg(d.join("setup/run.py")).args(["install", "--update", "no", "--accept-microsoft-license", "--progress", "jsonl", "--image"]).arg(disc);
+    }
     c.current_dir(&d).env("DS_GUI", "1").env("DS_ACCEPT_MS_LICENSE", "1");
     if let Some(g) = git {
         let old = std::env::var_os("PATH").unwrap_or_default();
@@ -206,6 +279,7 @@ pub fn recompile(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathB
             "progress" => {
                 st.1.insert(s("id"), (v["done"].as_f64()? / v["total"].as_f64()?.max(1.0)) as f32);
             }
+            "msg" if s("level") == "warn" => say(&tx2, s("text"), Kind::Info),
             "error" => {
                 let t = [s("text"), s("hint")].join(" ").trim().to_string();
                 f2.lock().unwrap().get_or_insert(t);

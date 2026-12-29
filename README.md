@@ -66,8 +66,13 @@ Neither builds into the game: they are Ghidra's guesses, written in another lang
 
 **Recompile to .exe** makes a Windows program from the game's own code, without RPCS3: its PowerPC and SPU code is translated to C with [ps3recomp](https://github.com/sp00nznet/ps3recomp) and compiled.
 
-- It works only for games that have a port with hand-made fixes. For now that is **Demon's Souls** (BLUS30443, BLES00932, BCAS20071, BCJS30022), through [timboat/demons-souls-recomp](https://github.com/timboat/demons-souls-recomp) (MIT). Other games need their own port first; use **Export .exe** for them.
-- The Studio downloads that port (a fixed, tested version), runs its installer and shows its progress. The first time takes 10 to 40 minutes and about 25 GB of space.
+- It works only for games that have a port with hand-made fixes. For now:
+  - **Demon's Souls** (BLUS30443, BLES00932, BCAS20071, BCJS30022), through [timboat/demons-souls-recomp](https://github.com/timboat/demons-souls-recomp) (MIT).
+  - **Apache: Air Assault** (BLUS30555, without an update), a port of this Studio (`ports/apache`): the menus and the flying lessons of the first mission run, mostly at the game's own 30 fps. It is young: films are skipped, and no mission has been played through to its end yet.
+
+  Other games need their own port first; use **Export .exe** for them.
+- The Studio downloads the port or its tools (a fixed, tested version), runs the installer and shows its progress. The first time takes 5 to 40 minutes and up to 25 GB of space (Apache: about 4 GB).
+- Apache's music and speech need the PS3 system software installed in the Studio or in RPCS3 (the game plays them with the console's own MP3 decoder). The PC needs a processor with AVX2 and FMA (2013 or newer) and a DirectX 12 graphics card.
 - The compiler needs Microsoft's C runtime and Windows SDK. The Studio asks you to accept [Microsoft's licence](https://go.microsoft.com/fwlink/?LinkId=2086102) first; they are downloaded from Microsoft into the game's folder.
 - You need `EBOOT.elf` next to `EBOOT.BIN`, decrypted with RPCS3 as for decompiling.
 - The result is in `~/Games/PS3 Native/Recompiled/<game>`: start `<game>.exe`. For another PC copy the whole folder (`deps` and `.venv` can stay behind). On Linux, **Play the .exe** starts it through GE-Proton or umu-launcher.
@@ -108,7 +113,7 @@ ps3-decomp-studio --decompile <game folder, file or project folder>
 ps3-decomp-studio --export <project folder>      (write the C again)
 ps3-decomp-studio --export-exe <project folder>       (a Windows folder with <game>.exe)
 ps3-decomp-studio --export-exe-full <project folder>  (the same with the game files)
-ps3-decomp-studio --recompile <project folder> --accept-microsoft-license  (a real .exe, Demon's Souls only)
+ps3-decomp-studio --recompile <project folder> --accept-microsoft-license  (a real .exe, Demon's Souls and Apache: Air Assault)
 ps3-decomp-studio --list
 ```
 
