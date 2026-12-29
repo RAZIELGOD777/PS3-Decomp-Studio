@@ -283,7 +283,7 @@ fn ensure_nids(tx: &Sender<Msg>) -> Result<(), String> {
 }
 
 /// A file in `dir` whose name matches `name` in any letter case
-fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
     let p = dir.join(name);
     if p.exists() {
         return Some(p);
@@ -821,9 +821,24 @@ impl Decomp {
     }
 }
 
+/// no console window flashing up on Windows
+pub fn hide(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
 pub fn open_folder(p: &Path) {
     #[cfg(windows)]
-    let _ = Command::new("explorer").arg(p).spawn();
+    {
+        // explorer needs backslashes in folders; web pages stay as they are
+        let s = p.to_string_lossy();
+        let s = if s.starts_with("http") { s.into_owned() } else { s.replace('/', "\\") };
+        let _ = Command::new("explorer").arg(s).spawn();
+    }
     #[cfg(not(windows))]
     let _ = Command::new("xdg-open").arg(p).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }

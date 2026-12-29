@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b0e22"/><stop offset="0.5" stop-color="#151a3e"/><stop offset="1" stop-color="#2a1d6b"/></linearGradient>
+    <radialGradient id="g1" cx="0.22" cy="0.5" r="0.45"><stop offset="0" stop-color="#4f7cff" stop-opacity="0.42"/><stop offset="1" stop-color="#4f7cff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="g2" cx="0.85" cy="0.2" r="0.5"><stop offset="0" stop-color="#9a4dff" stop-opacity="0.3"/><stop offset="1" stop-color="#9a4dff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#9a4dff"/></linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/><rect width="1280" height="640" fill="url(#g1)"/><rect width="1280" height="640" fill="url(#g2)"/>
+  <path d="M0 80H1280M0 160H1280M0 240H1280M0 320H1280M0 400H1280M0 480H1280M0 560H1280M80 0V640M160 0V640M240 0V640M320 0V640M400 0V640M480 0V640M560 0V640M640 0V640M720 0V640M800 0V640M880 0V640M960 0V640M1040 0V640M1120 0V640M1200 0V640" stroke="#ffffff" stroke-opacity="0.04" stroke-width="1"/>
+  <g font-family="JetBrains Mono, Noto Sans Mono, monospace" font-size="17" fill="#9a4dff" fill-opacity="0.38" transform="translate(800 70) rotate(-4)"><text y="0" xml:space="preserve">lwz r12,-0x7ff8(r12)   mtctr r12   bctr</text><text y="30" xml:space="preserve">li r11,0x8c   sc   stdu r1,-0x80(r1)</text><text y="60" xml:space="preserve">ld r2,0x8(r11)   bl 0x0010a3c4</text><text y="90" xml:space="preserve">oris r12,r12,0x16b   lwz r0,0x0(r12)</text></g>
+  <g transform="translate(890 446) rotate(-4) scale(0.74)">
+    <rect x="0" y="0" width="560" height="300" rx="22" fill="#0d1030" fill-opacity="0.88" stroke="#4f7cff" stroke-opacity="0.4" stroke-width="2"/>
+    <circle cx="28" cy="26" r="7" fill="#ff5f6d"/><circle cx="50" cy="26" r="7" fill="#ffc35a"/><circle cx="72" cy="26" r="7" fill="#4ade80"/>
+    <g font-family="JetBrains Mono, Noto Sans Mono, monospace" font-size="19"><text x="28" y="76" xml:space="preserve"><tspan fill="#c792ea">void</tspan><tspan fill="#82aaff"> FUN_0010a3c4</tspan><tspan fill="#cfd8ff">(int param_1)</tspan></text><text x="28" y="106" fill="#cfd8ff">{</text><text x="56" y="136" xml:space="preserve"><tspan fill="#c792ea">if</tspan><tspan fill="#82aaff"> (param_1 != </tspan><tspan fill="#cfd8ff">0) {</tspan></text><text x="84" y="166" xml:space="preserve"><tspan fill="#82aaff">cellGcmSetFlip</tspan><tspan fill="#cfd8ff">(DAT_019b5040);</tspan></text><text x="84" y="196" fill="#676e95">/* recompiled */</text><text x="56" y="226" fill="#cfd8ff">}</text><text x="56" y="256" xml:space="preserve"><tspan fill="#c792ea">return</tspan><tspan fill="#cfd8ff">;</tspan></text><text x="28" y="284" fill="#cfd8ff">}</text></g>
+  </g>
+  <image x="96" y="160" width="320" height="320" xlink:href="icon.svg"/>
+  <g font-family="Noto Sans, Inter, sans-serif">
+    <text x="448" y="262" font-size="74" font-weight="900" fill="url(#title)">PS3 Decomp</text>
+    <text x="448" y="346" font-size="74" font-weight="900" fill="url(#title)">Studio</text>
+    <text x="452" y="398" font-size="24" fill="#aab6e8">Cell PPU code → readable C, C++ and Rust</text>
+    <text x="452" y="432" font-size="24" fill="#aab6e8">Ghidra decompiler · play natively</text>
+  </g>
+</svg>

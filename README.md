@@ -1,5 +1,7 @@
 # PS3 Decomp Studio
 
+![PS3 Decomp Studio](assets/art/cover.png)
+
 Turn a PS3 game into readable C, then browse it: hover over a function name to preview it, and click it to jump there.
 
 1. **Add** a game. You can:
@@ -32,6 +34,46 @@ The results stay in `Projects/<game>/decomp`:
 - `syscalls.tsv`: which functions make which kernel calls
 - `game.h`: every function signature
 
+## Other languages: C++ and Rust
+
+On a decompiled game's page, **C ▶ C++** and **C ▶ Rust** write copies of the code:
+
+- `decomp-cpp/`: the same functions as `.cpp` files, with `game.hpp` defining Ghidra's types and helpers and declaring every function, library call and global. Good for reading and editing in an IDE.
+- `decomp-rust/`: every function translated mechanically into `unsafe` Rust. C casts become `as`, loops become `loop`/`while`, and C's `goto` (which Rust lacks) is kept as `goto!(LABEL)` with the label marked.
+
+Neither builds into the game: they are Ghidra's guesses, written in another language.
+
+## Play natively (Linux)
+
+**Build native game** packs a game as its own app in `~/Games/PS3 Native/<game>`, with an entry in your app menu:
+
+- The first time, the Studio builds a runtime from [RPCS3](https://rpcs3.net)'s source code, with a small patch (`assets/ps3native.patch`) that adds `--precompile`. This takes about 30 minutes, once. It needs `git`, `cmake`, `ninja`, Qt 6, LLVM 18 or newer and the Vulkan loader.
+- You install the PS3 system software once: download `PS3UPDAT.PUP` from [PlayStation's site](https://www.playstation.com/en-us/support/hardware/ps3/system-software/) and pick it in the Studio.
+- Building a game compiles all its PowerPC code to x86-64 ahead of time, using RPCS3's LLVM recompiler. **Play** then starts straight into the game, full screen or in a window. Graphics (RSX) and the SPU programs still run through RPCS3.
+- Each game keeps its own settings, saves and compiled code in its `data/` folder. The game files stay where they are, and the runtime plays your original `EBOOT.BIN`.
+
+## Export a Windows .exe
+
+**Export .exe** on a game's page makes `~/Games/PS3 Native/Windows/<game>` with the game's own program, `<game>.exe`, with its icon. Copy the whole folder to a Windows PC and start the .exe.
+
+- **Export .exe** leaves the game files out: at the first start the program asks for your game folder and remembers it.
+- **Export .exe + game files** copies the game in, so the folder is complete.
+- The .exe starts the original game program in [RPCS3](https://rpcs3.net)'s official Windows build (downloaded once, checked against its sha256, kept in `runtime/` with its own settings). It isn't built from the decompiled C code. The first start compiles the game's code for that PC.
+- It works in the Linux and the Windows Studio. On Windows, install the PS3 system software once with **Install system software…**, then use **Play** on the same page.
+- The PC needs Windows 10 or 11 (64-bit), a graphics card with Vulkan and Microsoft's Visual C++ Redistributable (x64).
+
+## Recompile to .exe
+
+**Recompile to .exe** makes a Windows program from the game's own code, without RPCS3: its PowerPC and SPU code is translated to C with [ps3recomp](https://github.com/sp00nznet/ps3recomp) and compiled.
+
+- It works only for games that have a port with hand-made fixes. For now that is **Demon's Souls** (BLUS30443, BLES00932, BCAS20071, BCJS30022), through [timboat/demons-souls-recomp](https://github.com/timboat/demons-souls-recomp) (MIT). Other games need their own port first; use **Export .exe** for them.
+- The Studio downloads that port (a fixed, tested version), runs its installer and shows its progress. The first time takes 10 to 40 minutes and about 25 GB of space.
+- The compiler needs Microsoft's C runtime and Windows SDK. The Studio asks you to accept [Microsoft's licence](https://go.microsoft.com/fwlink/?LinkId=2086102) first; they are downloaded from Microsoft into the game's folder.
+- You need `EBOOT.elf` next to `EBOOT.BIN`, decrypted with RPCS3 as for decompiling.
+- The result is in `~/Games/PS3 Native/Recompiled/<game>`: start `<game>.exe`. For another PC copy the whole folder (`deps` and `.venv` can stay behind). On Linux, **Play the .exe** starts it through GE-Proton or umu-launcher.
+- Building on Linux needs `python3`, `git`, `clang`, `lld` and `llvm`. On Windows the port brings its own tools; nothing is installed.
+- Never share the result: it contains the game's code and files.
+
 ## When a game doesn't work: Options
 
 The **Options** button at the top right opens these settings. They're saved in `~/.cache/ps3/settings.json`.
@@ -54,7 +96,7 @@ On a game's page, **Write the C again** keeps Ghidra's finished analysis and onl
 - A **JDK 21 or newer**. Set `JAVA_HOME`, or unpack it into `~/.local/opt`.
 - `curl`, used once to download the name list.
 
-On **Windows**, unzip the Studio and run `ps3-decomp-studio.exe`. Unpack Ghidra into `C:\` or your Downloads folder, or pick its folder in **Options**. Settings and the name list are kept in `%LOCALAPPDATA%\PS3DS`. The Windows build was only tested under Wine, which covered adding a game but not the Ghidra step.
+On **Windows**, unzip the Studio and run `ps3-decomp-studio.exe`. Unpack Ghidra into `C:\` or your Downloads folder, or pick its folder in **Options**. Settings and the name list are kept in `%LOCALAPPDATA%\PS3DS`. The Windows build was only tested under Wine, which covered adding a game and **Export .exe**; the Ghidra step, the Windows game page and recompiling on Windows haven't been tried on a real Windows PC.
 
 Ghidra can't use a project inside a hidden folder (one whose name starts with a dot), so keep the Studio somewhere else.
 
@@ -64,6 +106,9 @@ Ghidra can't use a project inside a hidden folder (one whose name starts with a 
 ps3-decomp-studio --add <game folder or file>
 ps3-decomp-studio --decompile <game folder, file or project folder>
 ps3-decomp-studio --export <project folder>      (write the C again)
+ps3-decomp-studio --export-exe <project folder>       (a Windows folder with <game>.exe)
+ps3-decomp-studio --export-exe-full <project folder>  (the same with the game files)
+ps3-decomp-studio --recompile <project folder> --accept-microsoft-license  (a real .exe, Demon's Souls only)
 ps3-decomp-studio --list
 ```
 

@@ -1,7 +1,11 @@
 //! PS3 Decomp Studio: add a decrypted PS3 game, decompile it with Ghidra, and browse the C code.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod convert;
 mod jobs;
+mod native;
+mod recomp;
+mod winexport;
 mod ps3;
 
 use eframe::egui;
@@ -388,6 +392,12 @@ struct App {
     decrypt: Option<(PathBuf, Option<PathBuf>)>,
     /// the RPCS3 games window: the list and its search text
     rpcs3: Option<(Vec<jobs::Rpcs3Game>, String)>,
+    /// the "install the PS3 system software" window
+    firmware: bool,
+    /// the game waiting for a yes to Microsoft's licence
+    licence: Option<Project>,
+    /// the Studio's icon, for the header
+    logo: Option<egui::TextureHandle>,
 }
 
 /// PS3DS_TEST="step;step;…" drives the window for hidden UI tests:
@@ -501,6 +511,8 @@ impl App {
             last_add: None,
             decrypt: None,
             rpcs3: None,
+            firmware: false, licence: None,
+            logo: None,
             test: std::env::var("PS3DS_TEST").ok().map(|t| TestScript { steps: t.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(), pos: 0, wait: 20, pointer: None, pending_click: None, shot: None, scroll: None }),
         }
     }
@@ -545,6 +557,87 @@ impl App {
             self.code = None;
         }
         self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "decompile", title: p.title.clone(), stage: "Starting Ghidra".into(), progress: if export_only { 0.5 } else { 0.0 }, lines: vec![], started: Instant::now(), ended: None });
+    }
+
+    /// Write a C++ or Rust copy of the decompiled code
+    fn start_convert(&mut self, p: &Project, rust: bool) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let dir = p.dir.clone();
+        std::thread::spawn(move || {
+            let r = if rust { convert::export_rust(&dir, &tx) } else { convert::export_cpp(&dir, &tx) };
+            let _ = tx.send(Msg::Done(r));
+        });
+        let title = format!("{} to {}", p.title, if rust { "Rust" } else { "C++" });
+        self.job = Some(Job { rx, cancel: Cancel::default(), project: Some(p.dir.clone()), what: if rust { "rust" } else { "cpp" }, title, stage: "Starting".into(), progress: 0.0, lines: vec![], started: Instant::now(), ended: None });
+    }
+
+    /// Build the native game (and the runtime, the first time)
+    fn start_native(&mut self, p: &Project) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        let proj = p.clone();
+        std::thread::spawn(move || {
+            let r = native::build_game(&proj, &tx, &c2);
+            let _ = tx.send(Msg::Done(r));
+        });
+        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "native", title: p.title.clone(), stage: "Starting".into(), progress: 0.02, lines: vec![], started: Instant::now(), ended: None });
+    }
+
+    /// Export a Windows folder with <game>.exe
+    fn start_export(&mut self, p: &Project, with_game: bool) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        let proj = p.clone();
+        std::thread::spawn(move || {
+            let r = winexport::export(&proj, with_game, &tx, &c2);
+            let _ = tx.send(Msg::Done(r));
+        });
+        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "exe", title: p.title.clone(), stage: "Starting".into(), progress: 0.02, lines: vec![], started: Instant::now(), ended: None });
+    }
+
+    fn start_recomp(&mut self, p: &Project) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        let proj = p.clone();
+        std::thread::spawn(move || {
+            let r = recomp::recompile(&proj, &tx, &c2);
+            let _ = tx.send(Msg::Done(r));
+        });
+        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "recomp", title: p.title.clone(), stage: "Starting".into(), progress: 0.01, lines: vec![], started: Instant::now(), ended: None });
+    }
+
+    fn start_firmware(&mut self, pup: PathBuf) {
+        if self.busy() {
+            self.toast("Wait for the current job to finish first", WARN);
+            return;
+        }
+        let (tx, rx) = channel();
+        let cancel = Cancel::default();
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            let r = native::install_firmware(&pup, &tx, &c2);
+            let _ = tx.send(Msg::Done(r));
+        });
+        self.job = Some(Job { rx, cancel, project: None, what: "firmware", title: "PS3 system software".into(), stage: "Installing".into(), progress: 0.3, lines: vec![], started: Instant::now(), ended: None });
     }
 
     fn start_refresh_names(&mut self) {
@@ -593,10 +686,15 @@ impl App {
             match &r {
                 Ok(dir) => {
                     j.progress = 1.0;
-                    j.stage = match j.what { "add" => "Added".into(), "names" => "Names updated".into(), _ => "Decompiled".into() };
+                    j.stage = match j.what { "add" => "Added".into(), "recomp" => "Game recompiled to .exe".into(), "names" => "Names updated".into(), "cpp" => "C++ copy written".into(), "rust" => "Rust copy written".into(), "native" => "Native game built".into(), "exe" => "Windows .exe exported".into(), "firmware" => "System software installed".into(), _ => "Decompiled".into() };
                     if j.project.is_none() && j.what == "add" {
                         j.project = Some(dir.clone());
                     }
+                }
+                Err(e) if e.starts_with(native::FIRMWARE_MARK) => {
+                    j.stage = "Needs the PS3 system software".into();
+                    j.lines.push((e[native::FIRMWARE_MARK.len()..].to_string(), Kind::Warn));
+                    self.firmware = true;
                 }
                 Err(e) if e.starts_with(ps3::ENCRYPTED) => {
                     // show the RPCS3 steps instead of a bare error
@@ -634,15 +732,29 @@ impl App {
 
 impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
+        if self.logo.is_none() {
+            if let Ok(i) = image::load_from_memory(include_bytes!("../assets/icon.png")) {
+                let i = i.to_rgba8();
+                let img = egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i);
+                self.logo = Some(ctx.load_texture("studio-logo", img, egui::TextureOptions::LINEAR));
+            }
+        }
+        let logo_tex = self.logo.clone();
         egui::TopBottomPanel::top("bar").exact_height(64.0).frame(egui::Frame::new().fill(PANEL)).show(ctx, |ui| {
             let r = ui.max_rect();
             gradient(ui.painter(), Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 2.0), r.right_bottom()), ACCENT, ACCENT2, true);
             // logo
             let logo = Rect::from_min_size(r.min + Vec2::new(20.0, 13.0), Vec2::splat(38.0));
             let lp = ui.painter();
-            lp.rect_filled(logo, CornerRadius::same(10), ACCENT);
-            lp.rect_filled(Rect::from_min_max(logo.center_top(), logo.right_bottom()), CornerRadius { ne: 10, se: 10, nw: 0, sw: 0 }, lerp(ACCENT, ACCENT2, 0.7));
-            lp.text(logo.center(), Align2::CENTER_CENTER, "PS3", bold(13.0), Color32::WHITE);
+            match &logo_tex {
+                Some(t) => {
+                    lp.image(t.id(), logo.expand(3.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+                None => {
+                    lp.rect_filled(logo, CornerRadius::same(10), ACCENT);
+                    lp.text(logo.center(), Align2::CENTER_CENTER, "PS3", bold(13.0), Color32::WHITE);
+                }
+            }
             lp.text(logo.right_center() + Vec2::new(14.0, -9.0), Align2::LEFT_CENTER, "PS3 Decomp Studio", bold(19.0), TEXT);
             lp.text(logo.right_center() + Vec2::new(14.0, 11.0), Align2::LEFT_CENTER, "Turn your PS3 games into readable C with Ghidra", prop(12.5), DIM);
             // tool status on the right
@@ -1099,6 +1211,29 @@ impl App {
                     }
                 }
             });
+            if p.decompiled {
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(egui::RichText::new("Other languages").color(DIM));
+                    for (rust, label, folder, tip) in [
+                        (false, "C  ▶  C++", "decomp-cpp", "Writes decomp-cpp: the same code as .cpp files with a header that defines Ghidra's types and declares every function and global. For reading and editing in an IDE."),
+                        (true, "C  ▶  Rust", "decomp-rust", "Writes decomp-rust: every function translated into unsafe Rust (casts become `as`, loops become loop/while). For reading: it doesn't build into the game."),
+                    ] {
+                        let have = p.dir.join(folder).exists();
+                        if button(ui, label, BtnStyle::Plain, !self.busy(), 0.0).on_hover_text(tip).clicked() {
+                            self.start_convert(p, rust);
+                        }
+                        if have && fn_chip(ui, &format!("Open {folder}"), ACCENT2).clicked() {
+                            jobs::open_folder(&p.dir.join(folder));
+                        }
+                    }
+                });
+            }
+            ui.add_space(18.0);
+            self.native_card(ui, p);
+            ui.add_space(14.0);
+            self.recomp_card(ui, p);
             ui.add_space(18.0);
             egui::Frame::new().fill(PANEL).corner_radius(14).stroke(stroke(1.0, LINE)).inner_margin(18).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1882,6 +2017,257 @@ impl App {
     }
 }
 
+/// A small status line: a dot, a label and its state
+fn status_dot(ui: &mut egui::Ui, label: &str, state: &str, c: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.0, c);
+        ui.label(egui::RichText::new(label).color(DIM).font(prop(13.0)));
+        ui.label(egui::RichText::new(state).font(bold(13.0)).color(c));
+    });
+}
+
+impl App {
+    /// "Play natively": build the game as its own app, then play it
+    fn native_card(&mut self, ui: &mut egui::Ui, p: &Project) {
+        let built = native::game_built(p);
+        let boot = native::boot_file(p);
+        egui::Frame::new().fill(PANEL).corner_radius(14).stroke(stroke(1.0, if built { alpha(GOOD, 0.6) } else { LINE })).inner_margin(18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                // a small controller-ish badge
+                let (r, _) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
+                gradient(ui.painter(), r, lerp(ACCENT, BG, 0.2), lerp(ACCENT2, BG, 0.2), true);
+                ui.painter().rect_stroke(r, CornerRadius::same(9), stroke(1.0, alpha(Color32::WHITE, 0.25)), StrokeKind::Inside);
+                ui.painter().add(egui::Shape::convex_polygon(vec![r.center() + Vec2::new(-5.0, -8.0), r.center() + Vec2::new(9.0, 0.0), r.center() + Vec2::new(-5.0, 8.0)], Color32::WHITE, Stroke::NONE));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(egui::RichText::new(if native::supported() { "Play natively" } else { "Play on Windows" }).font(bold(17.0)));
+                    ui.label(egui::RichText::new(if !native::supported() { "Makes a folder with this game's own .exe. It starts the game through RPCS3's official Windows build, with its own settings and saves." } else { "Builds this game as its own app: its PowerPC code is compiled to x86-64 ahead of time, so Play goes straight into the game. Graphics and SPU programs run through a runtime built from RPCS3's source." }).color(DIM).font(prop(13.0)));
+                });
+            });
+            ui.add_space(6.0);
+            if !native::supported() {
+                self.windows_card(ui, p, boot.is_some());
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 22.0;
+                let rt = native::runtime_ready();
+                status_dot(ui, "Runtime", if rt { "ready" } else { "built the first time (about 30 min)" }, if rt { GOOD } else { WARN });
+                let fw = native::firmware_ready();
+                status_dot(ui, "PS3 system software", if fw { "installed" } else { "needed" }, if fw { GOOD } else { WARN });
+                status_dot(ui, "This game", if built { "built" } else { "not built yet" }, if built { GOOD } else { DIM });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let running_here = self.job.as_ref().is_some_and(|j| j.ended.is_none() && j.project.as_ref() == Some(&p.dir) && j.what == "native");
+                if built {
+                    if button(ui, "▶  Play", BtnStyle::Primary, true, 140.0).on_hover_text("Starts the game full screen").clicked() {
+                        match native::play(p, false) {
+                            Ok(()) => self.toast(&format!("Starting {}…", p.title), GOOD),
+                            Err(e) => self.toast(&e, BAD),
+                        }
+                    }
+                    if button(ui, "Play in a window", BtnStyle::Plain, true, 0.0).clicked() {
+                        match native::play(p, true) {
+                            Ok(()) => self.toast(&format!("Starting {}…", p.title), GOOD),
+                            Err(e) => self.toast(&e, BAD),
+                        }
+                    }
+                }
+                let label = if running_here { "Building…" } else if built { "↻  Build again" } else { "Build native game" };
+                let style = if built { BtnStyle::Plain } else { BtnStyle::Primary };
+                let r = button(ui, label, style, !self.busy() && boot.is_some(), 0.0);
+                let r = if boot.is_none() { r.on_hover_text("The game's EBOOT.BIN wasn't found next to the added file") } else { r.on_hover_text("Makes ~/Games/PS3 Native/<game> and an app menu entry. Your game files are only read.") };
+                if r.clicked() {
+                    if native::runtime_ready() && !native::firmware_ready() {
+                        self.firmware = true;
+                    } else {
+                        self.start_native(p);
+                    }
+                }
+                if !native::firmware_ready() && native::runtime_ready() && fn_chip(ui, "Install system software…", WARN).clicked() {
+                    self.firmware = true;
+                }
+                if built && fn_chip(ui, "Open its folder", TEXT).clicked() {
+                    jobs::open_folder(&native::game_dir(p));
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("For Windows: a folder with the game's own .exe, started through RPCS3's Windows build.").color(DIM).font(prop(13.0)));
+            self.export_buttons(ui, p, boot.is_some());
+        });
+    }
+
+    /// "Recompile to .exe": the game's own code as a Windows program
+    fn recomp_card(&mut self, ui: &mut egui::Ui, p: &Project) {
+        let port = recomp::port(p);
+        let built = recomp::built(p);
+        egui::Frame::new().fill(PANEL).corner_radius(14).stroke(stroke(1.0, if built { alpha(GOOD, 0.6) } else { LINE })).inner_margin(18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Recompile to .exe").font(bold(17.0)));
+            ui.label(egui::RichText::new("Translates the game's own PowerPC and SPU code to C with ps3recomp and compiles it into a Windows program. No RPCS3 in it.").color(DIM).font(prop(13.0)));
+            ui.add_space(6.0);
+            let Some(port) = port else {
+                ui.label(egui::RichText::new("Not possible for this game yet: a recompiled game needs a port with hand-made fixes, and none is known for it. Use Export .exe instead.").color(WARN));
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let here = self.job.as_ref().is_some_and(|j| j.ended.is_none() && j.project.as_ref() == Some(&p.dir) && j.what == "recomp");
+                if built && button(ui, "▶  Play the .exe", BtnStyle::Primary, true, 0.0).clicked() {
+                    match recomp::play(p) {
+                        Ok(()) => self.toast(&format!("Starting {}…", p.title), GOOD),
+                        Err(e) => self.toast(&e, BAD),
+                    }
+                }
+                let label = if here { "Recompiling…" } else if built { "↻  Recompile again" } else { "Recompile to .exe" };
+                if button(ui, label, if built { BtnStyle::Plain } else { BtnStyle::Primary }, !self.busy(), 0.0).on_hover_text("The first time takes 10 to 40 minutes and about 25 GB of space. Your game files are only read.").clicked() {
+                    if recomp::licence_known(p) {
+                        self.start_recomp(p);
+                    } else {
+                        self.licence = Some(p.clone());
+                    }
+                }
+                if built && fn_chip(ui, "Open the .exe's folder", TEXT).clicked() {
+                    jobs::open_folder(&recomp::dir(p).unwrap());
+                }
+                if fn_chip(ui, "About this port", TEXT).on_hover_text(port.page).clicked() {
+                    jobs::open_folder(Path::new(port.page));
+                }
+            });
+        });
+    }
+
+    /// The compiler needs Microsoft's C runtime and SDK: the player has to accept their licence
+    fn licence_window(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.licence.clone() else { return };
+        let (mut yes, mut close) = (false, false);
+        let resp = egui::Modal::new(egui::Id::new("licence")).backdrop_color(alpha(Color32::BLACK, 0.6)).frame(modal_frame()).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.label(egui::RichText::new("Before recompiling").font(bold(22.0)));
+            ui.add_space(6.0);
+            ui.label("To make a Windows program, the port downloads Microsoft's C runtime and Windows SDK from Microsoft (about 1 GB, into the game's own folder; nothing is installed). It also downloads the port, ps3recomp and a few open-source tools.");
+            ui.add_space(6.0);
+            if button(ui, "Read Microsoft's licence", BtnStyle::Plain, true, 0.0).on_hover_text(recomp::MS_LICENCE).clicked() {
+                jobs::open_folder(Path::new(recomp::MS_LICENCE));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                yes = button(ui, "I accept Microsoft's licence: start", BtnStyle::Primary, !self.busy(), 0.0).clicked();
+                close = button(ui, "Cancel", BtnStyle::Plain, true, 90.0).clicked();
+            });
+        });
+        if yes {
+            self.start_recomp(&p);
+        }
+        if yes || close || resp.should_close() {
+            self.licence = None;
+        }
+    }
+
+    /// Windows: system software, play the exported game, export it
+    fn windows_card(&mut self, ui: &mut egui::Ui, p: &Project, found: bool) {
+        let (fw, made) = (native::firmware_ready(), winexport::exported(p));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.0;
+            status_dot(ui, "PS3 system software", if fw { "installed" } else { "needed" }, if fw { GOOD } else { WARN });
+            status_dot(ui, "This game", if made { "exported" } else { "not exported yet" }, if made { GOOD } else { DIM });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for (label, style, window) in [("▶  Play", BtnStyle::Primary, false), ("Play in a window", BtnStyle::Plain, true)] {
+                if made && button(ui, label, style, true, 0.0).clicked() {
+                    match winexport::play(p, window) {
+                        Ok(()) => self.toast(&format!("Starting {}…", p.title), GOOD),
+                        Err(e) => self.toast(&e, BAD),
+                    }
+                }
+            }
+            if !fw && fn_chip(ui, "Install system software…", WARN).clicked() {
+                self.firmware = true;
+            }
+        });
+        ui.add_space(8.0);
+        self.export_buttons(ui, p, found);
+    }
+
+    fn export_buttons(&mut self, ui: &mut egui::Ui, p: &Project, found: bool) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let ok = !self.busy() && found;
+                if button(ui, "Export .exe", BtnStyle::Primary, ok, 0.0).on_hover_text("The .exe asks for your game folder the first time it starts").clicked() {
+                    self.start_export(p, false);
+                }
+                if button(ui, "Export .exe + game files", BtnStyle::Plain, ok, 0.0).on_hover_text("Copies the game into the folder too, so it is complete. Needs as much space as the game.").clicked() {
+                    self.start_export(p, true);
+                }
+                if winexport::exported(p) && fn_chip(ui, "Open the Windows folder", TEXT).clicked() {
+                    jobs::open_folder(&winexport::export_dir(p));
+                }
+            });
+    }
+
+    /// How to get the PS3 system software (PS3UPDAT.PUP) and install it into the runtime
+    fn firmware_window(&mut self, ctx: &egui::Context) {
+        if !self.firmware {
+            return;
+        }
+        let mut close = false;
+        let mut pick = false;
+        let resp = egui::Modal::new(egui::Id::new("firmware")).backdrop_color(alpha(Color32::BLACK, 0.6)).frame(modal_frame()).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.label(egui::RichText::new("Install the PS3 system software").font(bold(22.0)));
+            ui.label(egui::RichText::new("Every PS3 game needs Sony's system software (firmware). It's a free download from PlayStation's site, installed once for all your native games.").color(DIM));
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.y = 12.0;
+            step(ui, 1, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Download PS3UPDAT.PUP from PlayStation");
+                    if button(ui, "Open the download page", BtnStyle::Plain, true, 0.0).on_hover_text(native::FIRMWARE_PAGE).clicked() {
+                        jobs::open_folder(Path::new(native::FIRMWARE_PAGE));
+                    }
+                });
+                ui.label(egui::RichText::new("On that page, use the \"Update using a computer\" download. The file is about 200 MB.").font(prop(12.5)).color(DIM));
+            });
+            step(ui, 2, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Pick the downloaded file");
+                    let ready = native::runtime_ready() || !native::supported();
+                    let ok = ready && !self.busy();
+                    if button(ui, "Pick PS3UPDAT.PUP…", BtnStyle::Primary, ok, 0.0).on_hover_text(if ready { "Installs it for the Studio's games" } else { "Build a native game first: that builds the runtime" }).clicked() {
+                        pick = true;
+                    }
+                });
+            });
+            step(ui, 3, |ui| {
+                ui.label(if native::supported() { "Then press Build native game again." } else { "Then press Export .exe (again)." });
+            });
+            ui.add_space(6.0);
+            if button(ui, "Close", BtnStyle::Plain, true, 90.0).clicked() {
+                close = true;
+            }
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if pick {
+            let start = jobs::home().join("Downloads");
+            if let Some(f) = rfd::FileDialog::new().set_directory(start).add_filter("PS3 system software", &["PUP", "pup"]).pick_file() {
+                self.firmware = false;
+                self.start_firmware(f);
+            }
+        } else if close {
+            self.firmware = false;
+        }
+    }
+}
+
 fn preview_ui(ui: &mut egui::Ui, cv: &mut CodeView, i: usize) {
     let f = cv.dec.funcs[i].clone();
     ui.set_max_width(620.0);
@@ -1958,6 +2344,7 @@ impl App {
             }
             "options" => self.options = Some(Settings::load()),
             "rpcs3" => self.rpcs3 = Some((jobs::rpcs3_games(), String::new())),
+            "firmware" => self.firmware = true,
             "decrypt" => self.decrypt = Some((PathBuf::from(arg), Some(PathBuf::from(arg)))),
             "scroll" => t.scroll = arg.parse().ok(),
             "move" => t.pointer = xy(),
@@ -2031,6 +2418,8 @@ impl eframe::App for App {
         self.options_window(ctx);
         self.rpcs3_window(ctx);
         self.decrypt_window(ctx);
+        self.firmware_window(ctx);
+        self.licence_window(ctx);
         // drop overlay
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let r = ctx.screen_rect();
@@ -2066,11 +2455,11 @@ impl eframe::App for App {
 
 fn cli(args: &[String]) -> Option<i32> {
     let cmd = args.get(1)?.as_str();
-    if !matches!(cmd, "--add" | "--decompile" | "--export" | "--list" | "--help") {
+    if !matches!(cmd, "--add" | "--decompile" | "--export" | "--to-cpp" | "--to-rust" | "--build-native" | "--export-exe" | "--export-exe-full" | "--recompile" | "--install-firmware" | "--list" | "--help") {
         return None;
     }
     if cmd == "--help" {
-        println!("ps3-decomp-studio                 open the Studio\nps3-decomp-studio --add PATH      add a game folder or executable\nps3-decomp-studio --decompile P   add (if needed) and decompile; P is a game or a project folder\nps3-decomp-studio --export P      write the C again from a finished Ghidra analysis\nps3-decomp-studio --list          list the projects");
+        println!("ps3-decomp-studio                 open the Studio\nps3-decomp-studio --add PATH      add a game folder or executable\nps3-decomp-studio --decompile P   add (if needed) and decompile; P is a game or a project folder\nps3-decomp-studio --export P      write the C again from a finished Ghidra analysis\nps3-decomp-studio --to-cpp P      write a C++ copy of the decompiled code (decomp-cpp)\nps3-decomp-studio --to-rust P     write an unsafe Rust copy of the decompiled code (decomp-rust)\nps3-decomp-studio --build-native P  build the game as a native app in ~/Games/PS3 Native (Linux)\nps3-decomp-studio --export-exe P  make a Windows folder with the game's own .exe (--export-exe-full also copies the game files)\nps3-decomp-studio --recompile P   recompile the game itself to a Windows .exe (games with a known port: Demon's Souls)\nps3-decomp-studio --install-firmware PS3UPDAT.PUP  install the PS3 system software for native games\nps3-decomp-studio --list          list the projects");
         return Some(0);
     }
     if cmd == "--list" {
@@ -2094,9 +2483,36 @@ fn cli(args: &[String]) -> Option<i32> {
         }
     });
     let r = (|| {
+        if cmd == "--install-firmware" {
+            return native::install_firmware(&path, &tx, &Cancel::default());
+        }
         let dir = if path.join("info.json").exists() { path.clone() } else { jobs::add_game(&path, &tx)? };
-        if cmd != "--add" {
-            jobs::decompile(&dir, &tx, &Cancel::default(), cmd == "--export")?;
+        match cmd {
+            "--add" => {}
+            "--to-cpp" => {
+                convert::export_cpp(&dir, &tx)?;
+            }
+            "--to-rust" => {
+                convert::export_rust(&dir, &tx)?;
+            }
+            "--build-native" => {
+                let p = jobs::read_project(&dir).ok_or("not a project folder")?;
+                native::build_game(&p, &tx, &Cancel::default())?;
+            }
+            "--recompile" => {
+                let p = jobs::read_project(&dir).ok_or("not a project folder")?;
+                if !recomp::licence_known(&p) && args.get(3).map(String::as_str) != Some("--accept-microsoft-license") {
+                    return Err(format!("this downloads Microsoft's C runtime and Windows SDK: read the licence ({}) and add --accept-microsoft-license if you accept it", recomp::MS_LICENCE));
+                }
+                recomp::recompile(&p, &tx, &Cancel::default())?;
+            }
+            "--export-exe" | "--export-exe-full" => {
+                let p = jobs::read_project(&dir).ok_or("not a project folder")?;
+                winexport::export(&p, cmd.ends_with("-full"), &tx, &Cancel::default())?;
+            }
+            _ => {
+                jobs::decompile(&dir, &tx, &Cancel::default(), cmd == "--export")?;
+            }
         }
         Ok::<_, String>(dir)
     })();
@@ -2110,6 +2526,7 @@ fn cli(args: &[String]) -> Option<i32> {
         Err(e) => {
             match e.strip_prefix(ps3::ENCRYPTED).and_then(|m| m.split_once('\n')) {
                 Some((msg, file)) => eprintln!("needs decrypting: {msg}\nfile: {file}"),
+                None if e.starts_with(native::FIRMWARE_MARK) => eprintln!("needs the PS3 system software: download PS3UPDAT.PUP from {} and run --install-firmware with it", native::FIRMWARE_PAGE),
                 None => eprintln!("error: {e}"),
             }
             Some(1)
