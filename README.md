@@ -56,9 +56,16 @@ Neither builds into the game: they are Ghidra's guesses, written in another lang
 
 ## Export a Windows .exe
 
-**Build from source** compiles the decompiled C in `decomp/src` with clang, with your changes in it, and lists every function the compiler refuses, with file and line. In the six games tested, 99.6 to 99.9 % of the functions compile. It was only tested on Linux. The result is `build-source/game.a`, a library of compiled functions. It isn't a playable game: the C is Ghidra's guess, and the PS3's system, graphics chip and SPU programs aren't in it. Needs clang and llvm.
+**Build from source, Apache: Air Assault** (BLUS30555): makes a **playable .exe from decompiled C**. The C comes from the Studio's own decompiler, `ps3dec` (in `ports/apache`). It starts from ps3recomp's exact translation of the PowerPC code and only makes changes that keep the behaviour: registers become variables, parameters and results are found over the whole program, compares become conditions. What it doesn't understand stays as it was, so the result runs.
 
-To change a game and play it, use a game with a port (**Recompile to .exe**): **Open its C++ source** shows the code its .exe is made of. Change it and press **Recompile again**.
+- **Open its C** shows the code (`source/src/*.cpp`). Change it and press **Build from source** again.
+- About 7,700 of the game's functions come from this C. The rest of the program is still translated code: switching on more functions makes the game stop, for now.
+- The C still has names like `r3` and jumps (`goto`). Ifs, loops and better names are the next step.
+- State: with it the game goes through its menus and starts the first mission. It was tested by script on one Linux PC, not played through.
+
+**Build from source, other games** (for Apache: **Check Ghidra's C**) compiles Ghidra's C in `decomp/src` with clang, with your changes in it, and lists every function the compiler refuses, with file and line. In the six games tested, 99.6 to 99.9 % of the functions compile. The result is `build-source/game.a`, a library of compiled functions. It isn't a playable game: this C is Ghidra's guess. It was only tested on Linux and needs clang and llvm.
+
+For Demon's Souls and Apache you can also change the translated code: **Open its C++ source** shows the code the recompiled .exe is made of. Change it and press **Recompile again**.
 
 **Export AppImage** (Linux) on a game's page makes one file, `~/Games/PS3 Native/Linux/<game>.AppImage`, that starts the game with a double-click. Inside are RPCS3's official Linux build and the PS3 system software you installed in the Studio.
 
@@ -125,6 +132,7 @@ Ghidra can't use a project inside a hidden folder (one whose name starts with a 
 ps3-decomp-studio --add <game folder or file>
 ps3-decomp-studio --decompile <game folder, file or project folder>
 ps3-decomp-studio --export <project folder>      (write the C again)
+ps3-decomp-studio --build-game-source <project folder> --accept-microsoft-license  (a playable .exe from decompiled C, Apache)
 ps3-decomp-studio --build-source <project folder>          (compile the decompiled C, with a report)
 ps3-decomp-studio --export-appimage <project folder>       (one AppImage file for Linux)
 ps3-decomp-studio --export-appimage-full <project folder>  (the same with the game files)

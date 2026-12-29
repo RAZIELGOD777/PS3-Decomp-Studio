@@ -397,7 +397,7 @@ struct App {
     /// the "install the PS3 system software" window
     firmware: bool,
     /// the game waiting for a yes to Microsoft's licence
-    licence: Option<Project>,
+    licence: Option<(Project, bool)>,
     /// the Studio's icon, for the header
     logo: Option<egui::TextureHandle>,
 }
@@ -645,7 +645,7 @@ impl App {
         self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "appimage", title: p.title.clone(), stage: "Starting".into(), progress: 0.02, lines: vec![], started: Instant::now(), ended: None });
     }
 
-    fn start_recomp(&mut self, p: &Project) {
+    fn start_recomp(&mut self, p: &Project, from_source: bool) {
         if self.busy() {
             self.toast("Wait for the current job to finish first", WARN);
             return;
@@ -655,10 +655,10 @@ impl App {
         let c2 = cancel.clone();
         let proj = p.clone();
         std::thread::spawn(move || {
-            let r = recomp::recompile(&proj, &tx, &c2);
+            let r = recomp::recompile(&proj, from_source, &tx, &c2);
             let _ = tx.send(Msg::Done(r));
         });
-        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: "recomp", title: p.title.clone(), stage: "Starting".into(), progress: 0.01, lines: vec![], started: Instant::now(), ended: None });
+        self.job = Some(Job { rx, cancel, project: Some(p.dir.clone()), what: if from_source { "gamesource" } else { "recomp" }, title: p.title.clone(), stage: "Starting".into(), progress: 0.01, lines: vec![], started: Instant::now(), ended: None });
     }
 
     fn start_firmware(&mut self, pup: PathBuf) {
@@ -722,7 +722,7 @@ impl App {
             match &r {
                 Ok(dir) => {
                     j.progress = 1.0;
-                    j.stage = match j.what { "add" => "Added".into(), "recomp" => "Game recompiled to .exe".into(), "names" => "Names updated".into(), "cpp" => "C++ copy written".into(), "rust" => "Rust copy written".into(), "native" => "Native game built".into(), "exe" => "Windows .exe exported".into(), "appimage" => "AppImage exported".into(), "source" => "Built from source".into(), "firmware" => "System software installed".into(), _ => "Decompiled".into() };
+                    j.stage = match j.what { "add" => "Added".into(), "recomp" => "Game recompiled to .exe".into(), "names" => "Names updated".into(), "cpp" => "C++ copy written".into(), "rust" => "Rust copy written".into(), "native" => "Native game built".into(), "exe" => "Windows .exe exported".into(), "appimage" => "AppImage exported".into(), "source" => "Built from source".into(), "gamesource" => "Game built from source".into(), "firmware" => "System software installed".into(), _ => "Decompiled".into() };
                     if j.project.is_none() && j.what == "add" {
                         j.project = Some(dir.clone());
                     }
@@ -1269,8 +1269,12 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     ui.label(egui::RichText::new("Compile the C").color(DIM));
+                    if recomp::has_source(p) {
+                        self.game_source(ui, p);
+                    }
+                    let own = recomp::has_source(p);
                     let here = self.job.as_ref().is_some_and(|j| j.ended.is_none() && j.project.as_ref() == Some(&p.dir) && j.what == "source");
-                    if button(ui, if here { "Building…" } else { "Build from source" }, BtnStyle::Plain, !self.busy(), 0.0).on_hover_text("Compiles the C in decomp/src with clang, with your changes in it, and lists every function the compiler refuses. It makes a library of compiled functions (build-source/game.a), not a playable game: use the buttons below for that.").clicked() {
+                    if button(ui, if here { "Building…" } else if own { "Check Ghidra's C" } else { "Build from source" }, BtnStyle::Plain, !self.busy(), 0.0).on_hover_text("Compiles the C in decomp/src with clang, with your changes in it, and lists every function the compiler refuses. It makes a library of compiled functions (build-source/game.a), not a playable game: use the buttons below for that.").clicked() {
                         self.start_source(p);
                     }
                     if let Some(s) = srcbuild::summary(&p.dir) {
@@ -2172,6 +2176,30 @@ impl App {
         });
     }
 
+    /// "Build from source" for a game that runs from the C of the Studio's own decompiler
+    fn game_source(&mut self, ui: &mut egui::Ui, p: &Project) {
+        let here = self.job.as_ref().is_some_and(|j| j.ended.is_none() && j.project.as_ref() == Some(&p.dir) && j.what == "gamesource");
+        let built = recomp::source_built(p);
+        if button(ui, if here { "Building…" } else { "Build from source" }, BtnStyle::Primary, !self.busy(), 0.0).on_hover_text("Makes a playable .exe from the C of the Studio's own decompiler, with your changes in it. About half of the game's functions come from this C, the rest is still translated code. The first time takes 10 to 40 minutes.").clicked() {
+            if recomp::licence_known(p) {
+                self.start_recomp(p, true);
+            } else {
+                self.licence = Some((p.clone(), true));
+            }
+        }
+        if built && button(ui, "▶  Play it", BtnStyle::Plain, true, 0.0).clicked() {
+            match recomp::play(p, true) {
+                Ok(()) => self.toast(&format!("Starting {}…", p.title), GOOD),
+                Err(e) => self.toast(&e, BAD),
+            }
+        }
+        if let Some(d) = recomp::source_dir(p).map(|d| d.join("src")).filter(|d| d.exists()) {
+            if fn_chip(ui, "Open its C", ACCENT2).clicked() {
+                jobs::open_folder(&d);
+            }
+        }
+    }
+
     /// "Recompile to .exe": the game's own code as a Windows program
     fn recomp_card(&mut self, ui: &mut egui::Ui, p: &Project) {
         let port = recomp::port(p);
@@ -2189,7 +2217,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let here = self.job.as_ref().is_some_and(|j| j.ended.is_none() && j.project.as_ref() == Some(&p.dir) && j.what == "recomp");
                 if built && button(ui, "▶  Play the .exe", BtnStyle::Primary, true, 0.0).clicked() {
-                    match recomp::play(p) {
+                    match recomp::play(p, false) {
                         Ok(()) => self.toast(&format!("Starting {}…", p.title), GOOD),
                         Err(e) => self.toast(&e, BAD),
                     }
@@ -2197,9 +2225,9 @@ impl App {
                 let label = if here { "Recompiling…" } else if built { "↻  Recompile again" } else { "Recompile to .exe" };
                 if button(ui, label, if built { BtnStyle::Plain } else { BtnStyle::Primary }, !self.busy(), 0.0).on_hover_text("The first time takes 10 to 40 minutes and about 25 GB of space. Your game files are only read.").clicked() {
                     if recomp::licence_known(p) {
-                        self.start_recomp(p);
+                        self.start_recomp(p, false);
                     } else {
-                        self.licence = Some(p.clone());
+                        self.licence = Some((p.clone(), false));
                     }
                 }
                 if built && fn_chip(ui, "Open the .exe's folder", TEXT).clicked() {
@@ -2218,7 +2246,7 @@ impl App {
 
     /// The compiler needs Microsoft's C runtime and SDK: the player has to accept their licence
     fn licence_window(&mut self, ctx: &egui::Context) {
-        let Some(p) = self.licence.clone() else { return };
+        let Some((p, from_source)) = self.licence.clone() else { return };
         let (mut yes, mut close) = (false, false);
         let resp = egui::Modal::new(egui::Id::new("licence")).backdrop_color(alpha(Color32::BLACK, 0.6)).frame(modal_frame()).show(ctx, |ui| {
             ui.set_width(620.0);
@@ -2237,7 +2265,7 @@ impl App {
             });
         });
         if yes {
-            self.start_recomp(&p);
+            self.start_recomp(&p, from_source);
         }
         if yes || close || resp.should_close() {
             self.licence = None;
@@ -2529,11 +2557,11 @@ impl eframe::App for App {
 
 fn cli(args: &[String]) -> Option<i32> {
     let cmd = args.get(1)?.as_str();
-    if !matches!(cmd, "--add" | "--decompile" | "--export" | "--to-cpp" | "--to-rust" | "--build-native" | "--export-exe" | "--export-exe-full" | "--export-appimage" | "--export-appimage-full" | "--build-source" | "--recompile" | "--install-firmware" | "--list" | "--help") {
+    if !matches!(cmd, "--add" | "--decompile" | "--export" | "--to-cpp" | "--to-rust" | "--build-native" | "--export-exe" | "--export-exe-full" | "--export-appimage" | "--export-appimage-full" | "--build-source" | "--build-game-source" | "--recompile" | "--install-firmware" | "--list" | "--help") {
         return None;
     }
     if cmd == "--help" {
-        println!("ps3-decomp-studio                 open the Studio\nps3-decomp-studio --add PATH      add a game folder or executable\nps3-decomp-studio --decompile P   add (if needed) and decompile; P is a game or a project folder\nps3-decomp-studio --export P      write the C again from a finished Ghidra analysis\nps3-decomp-studio --to-cpp P      write a C++ copy of the decompiled code (decomp-cpp)\nps3-decomp-studio --to-rust P     write an unsafe Rust copy of the decompiled code (decomp-rust)\nps3-decomp-studio --build-source P  compile the decompiled C and list the functions the compiler refuses (needs clang)\nps3-decomp-studio --build-native P  build the game as a native app in ~/Games/PS3 Native (Linux)\nps3-decomp-studio --export-exe P  make a Windows folder with the game's own .exe (--export-exe-full also copies the game files)\nps3-decomp-studio --export-appimage P  make one AppImage file for Linux (--export-appimage-full also puts the game files in)\nps3-decomp-studio --recompile P   recompile the game itself to a Windows .exe (games with a known port: Demon's Souls, Apache: Air Assault)\nps3-decomp-studio --install-firmware PS3UPDAT.PUP  install the PS3 system software for native games\nps3-decomp-studio --list          list the projects");
+        println!("ps3-decomp-studio                 open the Studio\nps3-decomp-studio --add PATH      add a game folder or executable\nps3-decomp-studio --decompile P   add (if needed) and decompile; P is a game or a project folder\nps3-decomp-studio --export P      write the C again from a finished Ghidra analysis\nps3-decomp-studio --to-cpp P      write a C++ copy of the decompiled code (decomp-cpp)\nps3-decomp-studio --to-rust P     write an unsafe Rust copy of the decompiled code (decomp-rust)\nps3-decomp-studio --build-source P  compile the decompiled C and list the functions the compiler refuses (needs clang)\nps3-decomp-studio --build-native P  build the game as a native app in ~/Games/PS3 Native (Linux)\nps3-decomp-studio --export-exe P  make a Windows folder with the game's own .exe (--export-exe-full also copies the game files)\nps3-decomp-studio --export-appimage P  make one AppImage file for Linux (--export-appimage-full also puts the game files in)\nps3-decomp-studio --build-game-source P  build a playable .exe from the C of the Studio's own decompiler (Apache: Air Assault)\nps3-decomp-studio --recompile P   recompile the game itself to a Windows .exe (games with a known port: Demon's Souls, Apache: Air Assault)\nps3-decomp-studio --install-firmware PS3UPDAT.PUP  install the PS3 system software for native games\nps3-decomp-studio --list          list the projects");
         return Some(0);
     }
     if cmd == "--list" {
@@ -2576,12 +2604,12 @@ fn cli(args: &[String]) -> Option<i32> {
                 let p = jobs::read_project(&dir).ok_or("not a project folder")?;
                 native::build_game(&p, &tx, &Cancel::default())?;
             }
-            "--recompile" => {
+            "--recompile" | "--build-game-source" => {
                 let p = jobs::read_project(&dir).ok_or("not a project folder")?;
                 if !recomp::licence_known(&p) && args.get(3).map(String::as_str) != Some("--accept-microsoft-license") {
                     return Err(format!("this downloads Microsoft's C runtime and Windows SDK: read the licence ({}) and add --accept-microsoft-license if you accept it", recomp::MS_LICENCE));
                 }
-                recomp::recompile(&p, &tx, &Cancel::default())?;
+                recomp::recompile(&p, cmd == "--build-game-source", &tx, &Cancel::default())?;
             }
             "--export-appimage" | "--export-appimage-full" => {
                 if !native::supported() {

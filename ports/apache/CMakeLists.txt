@@ -182,6 +182,16 @@ add_executable(${PROJECT_NAME}
     ${SPU_SOURCES}
 )
 
+# The game from the C of our own decompiler (decompiler/)
+if(DEC_SRC)
+    file(GLOB DEC_FILES CONFIGURE_DEPENDS "${DEC_OUT}/src/*.cpp")
+    list(APPEND DEC_FILES "${DEC_OUT}/glue.cpp" "${DEC_SRC}/switch.cpp")
+    target_sources(${PROJECT_NAME} PRIVATE ${DEC_FILES})
+    if(DEC_TEST)
+        set_source_files_properties(${DEC_FILES} PROPERTIES COMPILE_DEFINITIONS "DEC_TEST")
+    endif()
+endif()
+
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
 # changes the compile command of every lifted PPU TU, and those are large enough

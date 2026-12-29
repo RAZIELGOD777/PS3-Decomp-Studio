@@ -3,7 +3,10 @@
 decrypted) with ps3recomp and compiles it. Uses the setup modules of timboat/demons-souls-recomp (MIT) for the
 compilers and ps3recomp itself; everything about this game is in this folder.
 
-    run.py --image DISC_FOLDER [--flash RPCS3_DEV_FLASH] [--rpcs3 PROGRAM]
+    run.py --image DISC_FOLDER [--flash RPCS3_DEV_FLASH] [--rpcs3 PROGRAM] [--from-source [--fresh]]
+
+--from-source: our decompiler (ps3dec.py) writes the game's functions as C into source/, and the program is built from
+them (build-source/). Files in source/ that were changed by hand stay; --fresh writes them again.
 
 Finished steps are skipped. Events for the Studio: setup/progress.py."""
 import argparse, glob, hashlib, os, shutil, subprocess, sys
@@ -21,6 +24,10 @@ STEPS = [('venv', 'Setting up Python tools', 1), ('ps3recomp', 'Fetching ps3reco
          ('game', "Copying the game's files", 3), ('build', 'Compiling the program', 40)]
 EBOOT_SHA = '51b668752215524b749d65c1f4cc604cb5b86f34763f7af65ce7523f7a16c351'
 CHUNKS = 48
+
+
+# the functions that come from the decompiled C: this stretch was flown in the first mission, the rest stays translated
+FROM_SOURCE = '000EA39C-00686F58'
 
 
 def sha(*files):
@@ -109,7 +116,11 @@ def main():
     a.add_argument('--image', required=True)
     a.add_argument('--flash')
     a.add_argument('--rpcs3')
+    a.add_argument('--from-source', action='store_true')
+    a.add_argument('--fresh', action='store_true')
     a = a.parse_args()
+    if a.from_source:
+        STEPS.insert(5, ('patch', "Decompiling the game's code to C", 10))
     if not os.environ.get('APACHE_VENV'):
         progress.emit('plan', steps=[dict(id=i, title=t, weight=w) for i, t, w in STEPS])
         kit.step_venv(ROOT)
@@ -227,6 +238,30 @@ def main():
         os.makedirs(os.path.join(ROOT, d), exist_ok=True)
     progress.step('game', 'done')
 
+    rec, extra = os.path.join(PORT, 'recompiled'), []
+    if a.from_source:                                  # --- our decompiler: the game's functions as C
+        progress.step('patch', 'start')
+        src, joined, dec = os.path.join(ROOT, 'source'), os.path.join(PORT, 'joined'), os.path.join(HERE, 'ps3dec.py')
+        key = sha(dec, os.path.join(HERE, 'ps3write.py'), os.path.join(HERE, 'game_head.h')) + sha(elf) + FROM_SOURCE
+        if a.fresh or not done('.source', key) or not os.path.isfile(os.path.join(src, 'have.txt')):
+            if os.path.isdir(os.path.join(src, 'src')):    # never lose changes made by hand
+                n = 1
+                while os.path.exists(src + '-old%d' % n):
+                    n += 1
+                os.rename(src, src + '-old%d' % n)
+                progress.msg('the earlier C is kept in ' + os.path.basename(src) + '-old%d' % n, 'warn')
+            st = os.path.join(PORT, 'stage')
+            shutil.rmtree(st, ignore_errors=True)
+            os.makedirs(st)
+            shutil.copyfile(elf, os.path.join(st, 'EBOOT.ELF'))
+            setup.run([sys.executable, os.path.join(tools, 'ppu_loader.py'), 'EBOOT.ELF', '-o', 'out/'], st, os.path.join(LOGS, 'loader.log'), code='lift_failed')
+            setup.run([sys.executable, dec, rec, os.path.join(st, 'out', 'EBOOT.functions.json'), elf, src, FROM_SOURCE], st, os.path.join(LOGS, 'decompiler.log'), code='lift_failed')
+            shutil.rmtree(st, ignore_errors=True)
+            mark('.source', key)
+        setup.run([sys.executable, os.path.join(HERE, 'join.py'), rec, src, joined], ROOT, os.path.join(LOGS, 'join.log'), code='lift_failed')
+        rec, extra = os.path.join(joined, 'recompiled'), ['-DDEC_SRC=' + build.fwd(joined), '-DDEC_OUT=' + build.fwd(src), '-DDEC_TEST=ON']
+        progress.step('patch', 'done')
+
     # --- compile
     progress.step('build', 'start')
     llvm = build.find_llvm_cross()
@@ -235,13 +270,13 @@ def main():
     inc, lib, msc = build.xwin_paths(build.XWIN_DIR)
     env = dict(os.environ, INCLUDE=';'.join(inc), LIB=';'.join(lib))
     env.pop('EXTERNAL_INCLUDE', None)
-    f, b = build.fwd, os.path.join(ROOT, 'build')
+    f, b = build.fwd, os.path.join(ROOT, 'build-source' if a.from_source else 'build')
     ninja = build.pip_tool('ninja')
     cfg = [build.pip_tool('cmake'), '-S', f(HERE), '-B', f(b), '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + f(ninja),
            '-DCMAKE_TOOLCHAIN_FILE=' + f(os.path.join(ROOT, 'setup', 'clang-cl-xwin.cmake')), '-DDS_LLVM_BIN=' + f(llvm[1]),
            '-DDS_MSVC_COMPAT=' + msc, '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', '-DCMAKE_BUILD_TYPE=Fast',
            '-DPython3_EXECUTABLE=' + f(sys.executable), '-DPS3RECOMP_DIR=' + f(REC),
-           '-DRECOMP_DIR=' + f(os.path.join(PORT, 'recompiled')), '-DSPU_DIR=' + f(os.path.join(PORT, 'spu'))]
+           '-DRECOMP_DIR=' + f(rec), '-DSPU_DIR=' + f(os.path.join(PORT, 'spu')), *extra]
     progress.check_cancel()
     if build.run_quiet(cfg, env=env, what='configuring'):
         progress.fail('build_failed', 'CMake could not set up the build (see the log)')
@@ -249,7 +284,10 @@ def main():
         progress.fail('build_failed', 'compiling failed (see the log)')
     progress.check_written(os.path.join(b, 'ApacheRecomp.exe'), 'ApacheRecomp.exe')
     os.makedirs(os.path.join(ROOT, 'linux'), exist_ok=True)
-    for name, text, eol in (('PLAY.bat', PLAY_BAT, '\r\n'), ('linux/play.sh', PLAY_SH, '\n')):
+    names = ('PLAY-source.bat', 'linux/play-source.sh') if a.from_source else ('PLAY.bat', 'linux/play.sh')
+    for name, text, eol in ((names[0], PLAY_BAT, '\r\n'), (names[1], PLAY_SH, '\n')):
+        if a.from_source:
+            text = text.replace('build\\ApacheRecomp.exe', 'build-source\\ApacheRecomp.exe').replace('build/ApacheRecomp.exe', 'build-source/ApacheRecomp.exe')
         with open(os.path.join(ROOT, name), 'w', newline=eol) as f:
             f.write(text.replace('@ELF@', os.path.basename(elf)))
     progress.step('build', 'done')

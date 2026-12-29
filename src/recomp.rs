@@ -50,6 +50,10 @@ const PORTS: &[Port] = &[Port {
         ("find_jobs.py", include_bytes!("../ports/apache/find_jobs.py")),
         ("post_lift.py", include_bytes!("../ports/apache/post_lift.py")),
         ("fmod_modules.py", include_bytes!("../ports/apache/fmod_modules.py")),
+        ("ps3dec.py", include_bytes!("../ports/apache/ps3dec.py")),
+        ("ps3write.py", include_bytes!("../ports/apache/ps3write.py")),
+        ("join.py", include_bytes!("../ports/apache/join.py")),
+        ("game_head.h", include_bytes!("../ports/apache/game_head.h")),
     ])),
 }];
 /// what a port of the Studio's own needs from the repository: the compiler setup and the general ps3recomp fixes
@@ -64,6 +68,17 @@ pub fn dir(p: &Project) -> Option<PathBuf> {
 }
 pub fn built(p: &Project) -> bool {
     port(p).zip(dir(p)).is_some_and(|(q, d)| d.join(q.exe).exists())
+}
+/// The game can be built from the C of the Studio's own decompiler (ps3dec.py in its port)
+pub fn has_source(p: &Project) -> bool {
+    port(p).is_some_and(|q| q.own.is_some())
+}
+/// The decompiled C the game is built from: made by the first build, then the user's to change
+pub fn source_dir(p: &Project) -> Option<PathBuf> {
+    dir(p).filter(|_| has_source(p)).map(|d| d.join("source"))
+}
+pub fn source_built(p: &Project) -> bool {
+    has_source(p) && dir(p).is_some_and(|d| d.join("build-source/ApacheRecomp.exe").exists())
 }
 /// Microsoft's licence was accepted for this game's folder before
 pub fn licence_known(p: &Project) -> bool {
@@ -87,15 +102,15 @@ fn proton() -> Option<PathBuf> {
 }
 
 /// Starts the recompiled game: PLAY.bat on Windows, Proton (umu-launcher) on Linux
-pub fn play(p: &Project) -> Result<(), String> {
-    let d = dir(p).filter(|_| built(p)).ok_or("recompile the game first")?;
+pub fn play(p: &Project, from_source: bool) -> Result<(), String> {
+    let d = dir(p).filter(|_| if from_source { source_built(p) } else { built(p) }).ok_or("build the game first")?;
     let mut c = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.args(["/c", "PLAY.bat"]);
+        c.args(["/c", if from_source { "PLAY-source.bat" } else { "PLAY.bat" }]);
         c
     } else {
         let mut c = Command::new("sh");
-        c.arg("linux/play.sh");
+        c.arg(if from_source { "linux/play-source.sh" } else { "linux/play.sh" });
         if let Some(pr) = proton() {
             c.env("DS_RUNNER", "proton").env("PROTON", pr).env("SteamAppId", "0").env("SteamGameId", "0");
         } else if !["/usr/bin/umu-run", "/usr/local/bin/umu-run"].iter().any(|f| Path::new(f).exists()) && !d.join("deps/umu/umu/umu-run").exists() {
@@ -218,8 +233,12 @@ fn helpers(d: &Path, tx: &Sender<Msg>, cancel: &Cancel) -> Result<(PathBuf, Opti
 }
 
 /// Recompiles the game to its own .exe. The user has accepted Microsoft's licence for the C runtime and Windows SDK.
-pub fn recompile(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathBuf, String> {
+/// `from_source`: from the C of the Studio's own decompiler, with the user's changes in it.
+pub fn recompile(p: &Project, from_source: bool, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathBuf, String> {
     let q = port(p).ok_or("there is no recompiled port of this game yet")?;
+    if from_source && !has_source(p) {
+        return Err("building from source works only for Apache: Air Assault so far".into());
+    }
     let d = dir(p).unwrap();
     let boot = native::boot_file(p).ok_or("the game's EBOOT.BIN wasn't found next to the file that was added")?;
     let usr = boot.parent().unwrap();
@@ -230,7 +249,7 @@ pub fn recompile(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathB
         return Err("the port needs the disc's folder, with PS3_GAME in it".into());
     }
     let disc = root.parent().unwrap();
-    let _ = tx.send(Msg::Stage("Recompiling the game to an .exe".into()));
+    let _ = tx.send(Msg::Stage(if from_source { "Building the game from its decompiled C" } else { "Recompiling the game to an .exe" }.into()));
     say(tx, if q.own.is_some() { "The game's own code is translated to C and compiled. The first time takes 5 to 40 minutes and about 5 GB of space." } else { "The game's own code is translated to C and compiled. The first time takes 10 to 40 minutes and about 25 GB of space." }, Kind::Info);
     fetch(q, &d, tx, cancel)?;
     let (py, git) = helpers(&d, tx, cancel)?;
@@ -243,6 +262,9 @@ pub fn recompile(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathB
         }
         if let Some(r) = rpcs3(tx) {
             c.arg("--rpcs3").arg(r);
+        }
+        if from_source {
+            c.arg("--from-source");
         }
     } else {
         c.arg(d.join("setup/run.py")).args(["install", "--update", "no", "--accept-microsoft-license", "--progress", "jsonl", "--image"]).arg(disc);
@@ -300,6 +322,15 @@ pub fn recompile(p: &Project, tx: &Sender<Msg>, cancel: &Cancel) -> Result<PathB
         return Err(e);
     }
     r?;
+    if from_source {
+        if !source_built(p) {
+            return Err(format!("the build ended without a program (see logs/studio.log in {})", d.display()));
+        }
+        let n = std::fs::read_to_string(d.join("source/have.txt")).map(|t| t.lines().count()).unwrap_or(0);
+        say(tx, format!("Built from source: {n} functions come from the decompiled C in {}", d.join("source/src").display()), Kind::Ok);
+        say(tx, "The rest of the game is still translated code. Change the C and press Build from source again.", Kind::Info);
+        return Ok(p.dir.clone());
+    }
     if !built(p) {
         return Err(format!("the build ended without {} (see logs/studio.log in {})", q.exe, d.display()));
     }
